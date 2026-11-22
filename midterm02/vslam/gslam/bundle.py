@@ -279,6 +279,26 @@ def observation_sigma(sizes, cfg):
     return np.clip((np.maximum(sizes, 1e-3) / w['size_ref']) ** w['power'], w['lo'], w['hi'])
 
 
+def _order_calibration_last(gtsam, graph, n_poses, ckey):
+    """Elimination order for self-calibration BA: points first, then poses, the shared calibration key last.
+
+    The calibration key touches every projection factor.  As a dense column it makes COLAMD quadratic in the number of
+    points (hours per solve at ~1M tracks, dev117).  It is eliminated last anyway, so order the same structure without
+    it and append it: same symbolic fill, linear time, LM result equal to 1e-12 (dev117b, dev117c).
+    Returns None if the ordering does not cover every key (the caller then falls back to the plain ordering)."""
+    proxy = gtsam.SymbolicFactorGraph()
+    for i in range(graph.size()):
+        f = graph.at(i)
+        if f is None:
+            continue
+        keys = [k for k in f.keys() if k != ckey]
+        if keys:
+            proxy.push_back(gtsam.SymbolicFactor.FromKeys(gtsam.KeyVector(keys)))
+    ordering = gtsam.Ordering.ColamdConstrainedLastSymbolicFactorGraph(proxy, gtsam.KeyVector(list(range(n_poses))))
+    ordering.push_back(ckey)
+    return ordering if ordering.size() == graph.keys().size() else None
+
+
 def solve(K, poses, obs_track, obs_frame, uv, X, between, cfg, log=print, rel_sigma=None, extra=None, calib=None):
     """GTSAM LM。between：[(i, j, T_rel(4×4), noise model)]；rel_sigma：各觀測的像素標準差倍數（None = 全部 1）；
     extra：fn(graph, n_poses)，再往圖裡加其他因子（例如 LoGeR 距離因子；3D 點的 key = n_poses + 軌跡編號）。
@@ -299,6 +319,7 @@ def solve(K, poses, obs_track, obs_frame, uv, X, between, cfg, log=print, rel_si
     else:   # 量化成 0.05 一級，同一級共用一個 noise model
         level = np.round(rel_sigma / 0.05).astype(np.int64)
         models = {int(v): make_pixel(v * 0.05) for v in np.unique(level)}
+    tb = time.perf_counter()   # stage timings (log only; no effect on the result)
     graph = gtsam.NonlinearFactorGraph()
     values = gtsam.Values()
     for i, T in enumerate(poses):
@@ -322,24 +343,33 @@ def solve(K, poses, obs_track, obs_frame, uv, X, between, cfg, log=print, rel_si
             graph.add(factor(gtsam.Point2(*uv[k]), models[int(level[k])], int(obs_frame[k]), n + int(obs_track[k]), ckey))
     if extra is not None:
         extra(graph, n)
+    t_build = time.perf_counter() - tb
     params = gtsam.LevenbergMarquardtParams()
     params.setMaxIterations(cfg['max_iterations'])
     params.setRelativeErrorTol(cfg['relative_error_tol'])
     try:   # 先消去 3D 點、最後才消去位姿（Schur 補的順序），填入量最少
-        last = gtsam.KeyVector(list(range(n)) + ([ckey] if calib is not None else []))
-        params.setOrdering(gtsam.Ordering.ColamdConstrainedLastNonlinearFactorGraph(graph, last))
+        ordering = _order_calibration_last(gtsam, graph, n, ckey) if calib is not None else None
+        if ordering is None:
+            last = gtsam.KeyVector(list(range(n)) + ([ckey] if calib is not None else []))
+            ordering = gtsam.Ordering.ColamdConstrainedLastNonlinearFactorGraph(graph, last)
+        params.setOrdering(ordering)
     except Exception as exc:
         log('BA：無法指定消去順序（%s），使用預設 COLAMD' % exc)
+    t_order = time.perf_counter() - tb - t_build
+    log('BA 建圖 %.1f s（%d 個因子）、消去順序 %.1f s' % (t_build, graph.size(), t_order))
     t0 = time.perf_counter()
     optimizer = gtsam.LevenbergMarquardtOptimizer(graph, values, params)
     e0 = optimizer.error()
     result = optimizer.optimize()
     info = dict(initial_error=float(e0), final_error=float(optimizer.error()), iterations=int(optimizer.iterations()),
                 seconds=time.perf_counter() - t0)
+    t1 = time.perf_counter()
     new_poses = [se3.normalize(result.atPose3(i).matrix()) for i in range(n)]
     new_X = np.stack([result.atPoint3(n + j) for j in range(len(X))]) if len(X) else X
     if calib is not None:
         info['calibration'] = [float(v) for v in result.atCal3DS2(ckey).vector()]
+    info.update(build_seconds=t_build, ordering_seconds=t_order, extract_seconds=time.perf_counter() - t1)
+    log('BA LM %.1f s、取結果 %.1f s' % (info['seconds'], info['extract_seconds']))
     return new_poses, new_X, info
 
 

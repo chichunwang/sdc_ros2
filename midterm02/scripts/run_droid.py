@@ -62,6 +62,17 @@ EXPERIMENTS = {
     # Track1 的 D3／D4 沒有幫助（路線短）。0.625 倍時每張特徵圖 112×72×128，buffer 2048 剛好低於 int32 元素上限；keyframe 預估約 1900
     'D10_droid_selfcalib_depth_hnorm_loops_pgo_s0625': dict(scale=0.625, calib=True, depth=True, height_norm=True, loops=True, pgo=True,
                                                             alt_corr=True, buffer=2048),
+    # D11：D2 但 keyframe 較密（2026-11-22，Track1）。觀察：D2 只有 189 個 keyframe（1314 幀的 14%，約每 1.4 m 一個）；
+    # Track1 車速慢（每幀約 0.2 m），DROID 預設門檻（filter 2.4 px：平均光流小於此的幀不收；keyframe 4.0 px：與前一 keyframe 太近就刪，
+    # 都在 0.5 倍影像上量）是為較快的運動調的。剩下的誤差是各估計器在同地點重複的迴圈形狀差異（dev124），
+    # 迴圈形狀只由 keyframe 的全域 BA 決定，其餘 86% 的幀由 filler 只解位姿補上。假說：更多幀進全域 BA → 彎道形狀約束更多。
+    # 只改這兩個門檻（a：減半；b：1/4），其他與 D2 相同；buffer 放大到可容納全部 1314 幀。
+    'D11a_droid_selfcalib_dense': dict(scale=0.5, calib=True, buffer=1400, droid=dict(filter_thresh=1.2, keyframe_thresh=2.0)),
+    'D11b_droid_selfcalib_denser': dict(scale=0.5, calib=True, buffer=1400, droid=dict(filter_thresh=0.6, keyframe_thresh=1.0)),
+    # D12：D2，但畸變自校正改取 learned BA（F1＋learned，track01_full_2611221557：SIFT＋SuperPoint 160 萬個觀測，D2 的來源 E21 只有 31 萬）。
+    # 差異 k1 +0.0013、k2 −0.0039、cy +0.65 px（影像角落約 0.7 px）。D1 → D2（只差自校正）是陀螺儀航向上最大的改進，所以校正精度值得單獨驗證。
+    # 用法：--calib-from outputs/run/track01_full_2611221557
+    'D12_droid_learnedcalib': dict(scale=0.5, calib=True),
     'D9_droid_selfcalib_depth_hnorm_loops_pgo_below': dict(scale=0.5, calib=True, depth=True, height_norm=True, loops=True, pgo=True,
                                                            depth_below_axis=True),
 }
@@ -228,7 +239,8 @@ def main():
         if not a.calib_from:
             raise SystemExit('D2 需要 --calib-from（自校正 run 的目錄）')
         src = json.loads((ROOT / a.calib_from / 'test_info.json').read_text())
-        calib = src['summary']['graph']['bundle']['calibration']
+        # gslam run：summary.graph.bundle.calibration；droid_ba run（D12）：summary.bundle.calibration
+        calib = (src['summary'].get('graph') or {}).get('bundle', {}).get('calibration') or src['summary']['bundle']['calibration']
         K[0, 2], K[1, 2] = calib['cx'], calib['cy']
         dist = np.array([calib['k1'], calib['k2'], 0, 0, 0.0])
         maps = cv2.initUndistortRectifyMap(K, dist, None, K, (w0, h0), cv2.CV_32FC1)
@@ -271,7 +283,8 @@ def main():
         w.writerow(['idx', 'timestamp_ns', 'image', 'ply'])
         for i, name in enumerate(ts):
             w.writerow([i, name, 'images/%s.jpg' % name, 'raw_ply/%s.ply' % name])
-    droid_cfg = dict(DROID_DEFAULTS, buffer=a.buffer or exp.get('buffer', DROID_DEFAULTS['buffer']))
+    droid_cfg = dict(DROID_DEFAULTS, **exp.get('droid', {}))   # D11：實驗可覆寫 DROID 門檻（其他實驗沒有 'droid'，與原本相同）
+    droid_cfg['buffer'] = a.buffer or exp.get('buffer', DROID_DEFAULTS['buffer'])
     params = dict(experiment=a.experiment, alt_corr=bool(exp.get('alt_corr')), image_scale=s, image_size=[w1, h1], intrinsics=intr.tolist(),
                   calibration=calib, calib_from=a.calib_from,
                   depth_prior=('LoGeR raw_ply, median per 1/8 cell, z < %.1f m' % LOGER_CLIP_M) if exp.get('depth') else None,

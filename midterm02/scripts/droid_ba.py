@@ -14,6 +14,10 @@ F1 把兩者接起來：BA 初值與相鄰幀邊（鬆，只固定尺度、撐�
 深度因子（bundle.depth 的設定，含逐幀 LoGeR 尺度 s_i）只加在這些軌跡上，其他軌跡完全照舊。靜止／剛起步的幀因此有自己的 SIFT 觀測，
 不必借 DROID 的邊（Track1 E18 對所有觀測加深度因子曾讓 IMU 殘差變差，所以這裡只加在原本會被丟掉的軌跡上）。
 
+--opp-ground-sigma-scale（droid_ba-9，交叉驗證用）：--opp-sigma-scale 0.03 把俯仰、側傾、橫向、垂直一起綁緊，
+雙向交叉驗證（dev91）橫向、垂直好約 0.03，沿線卻變差。假說：彎道上橫向會牽動 GICP 量不到的沿線；俯仰、側傾、垂直
+由地面決定、與沿線無關。這個選項只乘俯仰、側傾、垂直（rx、rz、ty），橫向不變，用來檢驗這個假說。預設 1.0 時輸出與 droid_ba-8 相同。
+
 --weak-odom（droid_ba-7，有效版本）：--gap-odom 只換缺配對的邊沒有效（track02_full_2611200056，折點移到旁邊的幀）。
 真正的原因是 BA 會篩掉視差 < 1° 的軌跡：靜止／剛起步的幀即使有上千個配對，篩選後與相鄰幀共同的軌跡數是 0
 （Track2 恰好 21 對：1–7、39、1654–1666；門檻 1～20 都是同一組），這些幀在 BA 裡只剩鬆的相鄰幀邊。
@@ -69,6 +73,8 @@ def main():
     ap.add_argument('--holdout', action='store_true', help='remeasure 驗證用：只用偶數編號的反向配對（產生 test run）')
     ap.add_argument('--opp-sigma-scale', type=float, default=1.0,
                     help='交叉驗證用：反向邊「可信分量」（俯仰、側傾、橫向、垂直）的標準差乘這個倍數；航向與沿線不變')
+    ap.add_argument('--opp-ground-sigma-scale', type=float, default=1.0,
+                    help='交叉驗證用：反向邊只有「地面決定的分量」（俯仰、側傾、垂直）的標準差乘這個倍數；橫向、航向、沿線不變')
     ap.add_argument('--gap-odom', action='store_true',
                     help='（無效，留作紀錄）只把缺相鄰 SIFT 配對的相鄰幀邊改用 DROID 實際精度的標準差（GAP_ODOM_SIGMA）')
     ap.add_argument('--low-parallax-depth', action='store_true',
@@ -180,6 +186,7 @@ def main():
     opp_sigma = np.asarray(E['opp_sigma'], dtype=np.float64).copy()
     # Pose3 切空間順序 [rx, ry, rz, tx, ty, tz]（相機座標：x 右、y 下、z 前）→ 可信：rx 俯仰、rz 側傾、tx 橫向、ty 垂直
     opp_sigma[..., [0, 2, 3, 4]] *= a.opp_sigma_scale
+    opp_sigma[..., [0, 2, 4]] *= a.opp_ground_sigma_scale   # ground-determined only: pitch, roll, vertical
     if opp_sigma.ndim == 1:
         opp_noise = robust(opp_sigma)
         between += [(int(i), int(j), Z, opp_noise) for (i, j), Z in zip(E['opp_ij'], E['opp_T'])]
@@ -201,12 +208,14 @@ def main():
                           str(data / 'sample_submission.csv')], capture_output=True, text=True)
     info.update(status='success' if chk.returncode == 0 and binfo.get('status') == 'ok' else 'failed',
                 experiment=('F2_droid_sift_ba_remeasured' if a.remeasure_opposite else 'F1_droid_sift_ba') + ('_learned' if learned else '') + ('_weakodom' if a.weak_odom else ('_gapodom' if a.gap_odom else '')) + ('_lpdepth' if a.low_parallax_depth else '')
+                + ('_oppground%g' % a.opp_ground_sigma_scale if a.opp_ground_sigma_scale != 1.0 else '')
                 + ('_holdout' if a.holdout else ''),
-                version='droid_ba-8', frame_count=len(ts),
+                version='droid_ba-9', frame_count=len(ts),
                 parameters=dict(source_run=str(src.relative_to(ROOT)), source_result_sha256=digest(src / result_name),
                                 ba_input_run=str(bsrc.relative_to(ROOT)),
                                 ba_input_sha256=digest(bsrc / 'debug' / 'bundle_input.npz'),
                                 edges_from=str(esrc.relative_to(ROOT)), remeasure_opposite=remeasure, opp_sigma_scale=a.opp_sigma_scale,
+                                opp_ground_sigma_scale=a.opp_ground_sigma_scale,
                                 gap_odom=dict(sigma=list(GAP_ODOM_SIGMA), frames=gaps, rule='weak' if a.weak_odom else 'gap') if gaps else None,
                                 low_parallax_depth=lp_info,
                                 bundle_params_from=a.experiment, bundle=cfg, graph=g),

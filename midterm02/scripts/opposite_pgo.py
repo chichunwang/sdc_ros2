@@ -18,8 +18,15 @@ P2（--along，2026-11-19，outputs/cache/dev70_along_sym.py）：沿線的系�
 所以沿線分量改用這個對稱子圖量測（其他分量照舊），標準差 0.3（F1 上的 IQR 0.35）。
 **留出驗證失敗**（outputs/cache/dev71_p2_holdout_eval.py，doc/03）：留出配對的沿線殘差 0.129 → 0.195 m、橫向 0.152 → 0.178 m（對照 P1 holdout），
 各組位姿都殘留 −0.1～−0.17 m 的同號偏差，代表對稱子圖仍有假象。保留為選項、預設關閉，正式結果不用。
+（2026-11-22 dev80 找到根本原因：GICP 對沿線位移幾乎沒有反應——把一側搬 1 m，量到的修正斜率只有 −0.09，橫向對照 −0.98。
+點雲在街道方向沒有可對準的結構，量到的只是初值附近的值，不是量測。）
 
-    python scripts/opposite_pgo.py --from outputs/run/<D8 run> [--along]   （vslam 容器：需要 small_gicp）
+P3（--along-road，2026-11-22，scripts/road_along.py）：沿線改用路面鳥瞰圖量測（路面標線、人孔等兩個方向都看得到）。
+先照 P1 解一次，在 P1 的結果上量每一對的路面沿線修正（P1 已把橫向對齊，鳥瞰圖才疊得起來），可信的配對加一條只約束沿線的邊
+（其他 5 個分量標準差 1e3），再從同一組 D8 初值重解。所以和 P1 的差別只有這些新邊。--holdout 時沿線邊與反向邊留出同一批配對。
+
+    python scripts/opposite_pgo.py --from outputs/run/<D8 run> [--along] [--along-road] [--holdout --holdout-block 10 [--holdout-fold 1]]
+    （vslam 容器：需要 small_gicp）
 """
 import argparse
 import csv
@@ -37,6 +44,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from create_run import create_run, digest  # noqa: E402
 import droid_loops as dl  # noqa: E402
+import road_along as ra  # noqa: E402
 from run_droid import read_ply_xyz, PGO_SIGMAS  # noqa: E402
 
 # 反向配對的選取：每 STEP 幀一個，找時間相隔 > MIN_GAP 幀、行進方向相反（夾角 > 150°）、水平距離 < MAX_DIST 的最近一幀
@@ -137,7 +145,7 @@ def opposite_pairs(T):
     return pairs, up
 
 
-def measure_opposite(T, holdout=False, along=False, block=1):
+def measure_opposite(T, holdout=False, along=False, block=1, fold=0):
     """目前位姿 T 下的反向重訪配準 → (rows, opp)。Ctx 的 data／ts／hs／K0／Kc／dist 要先設好（T 由這裡設定）。
 
     rows：每對的配準結果（寫 debug/opposite_registration.csv）；opp：通過閘門的邊 [(a, b, Z_ab, σ6)]。
@@ -163,7 +171,7 @@ def measure_opposite(T, holdout=False, along=False, block=1):
             al = float((Rb.T @ Ta[:3, 3])[2])
             rot_a = float(np.degrees(np.arccos(np.clip((np.trace(Ta[:3, :3]) - 1) / 2, -1, 1))))
             al_ok = ok and frac_a >= MIN_INLIER_FRAC and rot_a <= MAX_ROT_DEG and abs(al) <= MAX_ALONG
-        use = ok and (not holdout or (k // block) % 2 == 0)
+        use = ok and (not holdout or (k // block) % 2 == fold)   # fold 1：反過來，奇數塊當約束（雙向交叉驗證）
         rows.append(dict(frame_a=fa, frame_b=fb, inlier_frac=frac, converged=int(conv), rot_deg=rot, lateral=loc[0],
                          vertical=loc[1], along=loc[2], accepted=int(ok), used=int(use),
                          along_sym=al, along_inlier_frac=frac_a, along_accepted=int(al_ok)))
@@ -178,10 +186,39 @@ def measure_opposite(T, holdout=False, along=False, block=1):
     return rows, opp
 
 
+def road_along_edges(T, rows, holdout=False, block=1, fold=0):
+    """P3：在位姿 T（P1 的結果）上量每一對的路面沿線修正，回傳只約束沿線的邊 [(a, b, Z_ab, σ6)]，並把量測寫進 rows。
+    只用 P1 配準通過閘門的配對；--holdout 時與反向邊留出同一批（第 k 對屬於第 k // block 塊，偶數塊當邊）。"""
+    Ctx.T = T
+    ra.Ctx.T, ra.Ctx.ts, ra.Ctx.data, ra.Ctx.Kc, ra.Ctx.dist = T, Ctx.ts, Ctx.data, Ctx.Kc, Ctx.dist
+    ra.Ctx.cloud, ra.Ctx.approach = _cloud, APPROACH
+    up = -T[:, :3, 1].mean(0)
+    ra.Ctx.up = up / np.linalg.norm(up)
+    pairs = [(r['frame_a'], r['frame_b']) for r in rows]
+    with Pool(12) as pool:
+        res = pool.map(ra.measure, pairs, chunksize=1) if pairs else []
+    edges = []
+    sigma = [1e3] * 5 + [ra.SIGMA]                     # b 相機座標 [旋轉 x,y,z, 橫向, 垂直, 前進]：只約束前進（沿線）
+    for k, (r, m) in enumerate(zip(rows, res)):
+        ok = bool(r['accepted']) and m is not None and m['accepted']
+        use = ok and (not holdout or (k // block) % 2 == fold)
+        r.update(road_along=m['along'] if m else np.nan, road_lateral=m['lateral'] if m else np.nan,
+                 road_peak=m['peak'] if m else np.nan, road_second=m['second'] if m else np.nan,
+                 road_accepted=int(ok), road_used=int(use))
+        if use:
+            fa, fb = r['frame_a'], r['frame_b']
+            f = T[fb, :3, 2] - (T[fb, :3, 2] @ ra.Ctx.up) * ra.Ctx.up
+            Tw = np.eye(4)
+            Tw[:3, 3] = m['along'] * f / np.linalg.norm(f)   # 把 b 側沿它的水平前進方向搬 along
+            edges.append((fa, fb, dl.inv(T[fa]) @ Tw @ T[fb], sigma))
+    return edges
+
+
 def write_rows(path, rows):
     with open(path, 'w', newline='') as f:
         w = csv.DictWriter(f, ['frame_a', 'frame_b', 'inlier_frac', 'converged', 'rot_deg', 'lateral', 'vertical', 'along',
-                               'accepted', 'used', 'along_sym', 'along_inlier_frac', 'along_accepted'])   # Track1 沒有反向重訪：只有表頭
+                               'accepted', 'used', 'along_sym', 'along_inlier_frac', 'along_accepted',
+                               'road_along', 'road_lateral', 'road_peak', 'road_second', 'road_accepted', 'road_used'])   # Track1 沒有反向重訪：只有表頭
         w.writeheader()
         w.writerows(rows)
 
@@ -191,7 +228,10 @@ def main():
     ap.add_argument('--from', dest='src', required=True, help='DROID D8 的 run 目錄')
     ap.add_argument('--holdout', action='store_true', help='驗證用：只用偶數編號的反向配對當約束，奇數留著評估（正式結果不用）')
     ap.add_argument('--holdout-block', type=int, default=1, help='--holdout 時每塊的配對數（1＝偶數／奇數交錯）')
+    ap.add_argument('--holdout-fold', type=int, default=0, choices=[0, 1],
+                    help='--holdout 時哪一半當約束：0＝偶數塊（預設）、1＝奇數塊（雙向交叉驗證的另一半）')
     ap.add_argument('--along', action='store_true', help='P2：沿線分量也約束（對稱子圖量測，見檔頭說明）')
+    ap.add_argument('--along-road', action='store_true', help='P3：沿線改用路面鳥瞰圖量測（scripts/road_along.py，見檔頭說明）')
     a = ap.parse_args()
     src = (ROOT / a.src) if not Path(a.src).is_absolute() else Path(a.src)
     sinfo = json.loads((src / 'test_info.json').read_text())
@@ -239,22 +279,35 @@ def main():
     t1 = time.time()
 
     # ---- 反向重訪的點雲配準
-    rows, opp = measure_opposite(T, a.holdout, a.along, a.holdout_block)
+    rows, opp = measure_opposite(T, a.holdout, a.along, a.holdout_block, a.holdout_fold)
     (run / 'debug').mkdir(exist_ok=True)
-    write_rows(run / 'debug' / 'opposite_registration.csv', rows)
-    # 量測到的邊另存，供後續（F1 的 BA）直接使用：same＝同方向閉環（預設標準差），opp＝反向約束（各自的標準差）
-    np.savez(run / 'debug' / 'edges.npz',
-             same_ij=np.array([(i, j) for i, j, _ in same], dtype=np.int64).reshape(-1, 2),
-             same_T=np.array([Tm for _, _, Tm in same]).reshape(-1, 4, 4), same_T_pnp=np.array(same_pnp).reshape(-1, 4, 4),
-             opp_ij=np.array([(i, j) for i, j, _, _ in opp], dtype=np.int64).reshape(-1, 2),
-             opp_T=np.array([Z for _, _, Z, _ in opp]).reshape(-1, 4, 4),
-             opp_sigma=np.array([s for _, _, _, s in opp]).reshape(-1, 6) if a.along else np.array(OPP_SIGMA),
-             same_sigma=np.array([PGO_SIGMAS['loop_sigma_rot']] * 3 + [PGO_SIGMAS['loop_sigma_trans']] * 3))
+
+    def save_edges(opp_edges, per_edge_sigma):
+        # 量測到的邊另存，供後續（F1 的 BA）直接使用：same＝同方向閉環（預設標準差），opp＝反向約束（各自的標準差）
+        write_rows(run / 'debug' / 'opposite_registration.csv', rows)
+        np.savez(run / 'debug' / 'edges.npz',
+                 same_ij=np.array([(i, j) for i, j, _ in same], dtype=np.int64).reshape(-1, 2),
+                 same_T=np.array([Tm for _, _, Tm in same]).reshape(-1, 4, 4), same_T_pnp=np.array(same_pnp).reshape(-1, 4, 4),
+                 opp_ij=np.array([(i, j) for i, j, _, _ in opp_edges], dtype=np.int64).reshape(-1, 2),
+                 opp_T=np.array([Z for _, _, Z, _ in opp_edges]).reshape(-1, 4, 4),
+                 opp_sigma=np.array([s for _, _, _, s in opp_edges]).reshape(-1, 6) if per_edge_sigma else np.array(OPP_SIGMA),
+                 same_sigma=np.array([PGO_SIGMAS['loop_sigma_rot']] * 3 + [PGO_SIGMAS['loop_sigma_trans']] * 3))
+    save_edges(opp, a.along)
     t2 = time.time()
 
     # ---- 逐幀 pose graph：相鄰幀（目前估計）＋同方向閉環＋反向約束
     T2, pg = dl.pose_graph(T, same + opp, **P1_SIGMAS, max_nfev=300)
     t3 = time.time()
+    road, pg_p1, t_road = [], None, 0.0
+    if a.along_road:
+        # ---- P3：在 P1 的結果上量路面沿線，加上只約束沿線的邊，從同一組 D8 初值重解（與 P1 只差這些邊）
+        road = road_along_edges(T2, rows, a.holdout, a.holdout_block, a.holdout_fold)
+        save_edges(opp + road, True)
+        t_road = time.time() - t3
+        pg_p1 = pg
+        T2, pg = dl.pose_graph(T, same + opp + road, **P1_SIGMAS, max_nfev=300)
+        Ctx.T = T2
+        t3 = time.time()
     with open(run / result_name, 'w', newline='') as f:
         w = csv.writer(f)
         w.writerow(['timestamp'] + ['m%d%d' % (i, j) for i in range(4) for j in range(4)])
@@ -268,30 +321,41 @@ def main():
     chk = subprocess.run([sys.executable, str(ROOT / 'scripts/check_submission.py'), str(run / result_name),
                           str(data / 'sample_submission.csv')], capture_output=True, text=True)
     acc = [r for r in rows if r['accepted']]
-    exp_name = ('P2_opposite_revisit_along' if a.along else 'P1_opposite_revisit') + ('_holdout' if a.holdout else '')
+    exp_name = ('P2_opposite_revisit_along' if a.along else 'P1_opposite_revisit') + ('_road_along' if a.along_road else '') \
+        + (('_holdout' + ('_fold1' if a.holdout_fold else '')) if a.holdout else '')
+    road_acc = [r for r in rows if r.get('road_accepted')]
     info.update(
         status='success' if chk.returncode == 0 else 'failed', experiment=exp_name,
-        version='opposite_pgo-3', frame_count=len(ts),
+        version='opposite_pgo-4', frame_count=len(ts),
         parameters=dict(source_run=str(src.relative_to(ROOT)), source_result_sha256=digest(src / result_name),
                         step=STEP, min_gap=MIN_GAP, max_dist=MAX_DIST, min_cos=MIN_COS, approach=APPROACH, stride=STRIDE,
                         radius=RADIUS, max_depth=MAX_DEPTH, max_above=MAX_ABOVE, min_inlier_frac=MIN_INLIER_FRAC,
                         max_rot_deg=MAX_ROT_DEG, max_vertical=MAX_VERT, max_lateral=MAX_LAT, opposite_sigma=OPP_SIGMA,
-                        pgo_sigmas=P1_SIGMAS, unit=Ctx.unit, holdout=a.holdout, holdout_block=a.holdout_block, calibration=calib,
+                        pgo_sigmas=P1_SIGMAS, unit=Ctx.unit, holdout=a.holdout, holdout_block=a.holdout_block, holdout_fold=a.holdout_fold, calibration=calib,
                         along=dict(enabled=a.along, radius=ALONG_RADIUS, max_depth=ALONG_MAX_DEPTH, sigma=ALONG_SIGMA,
-                                   max_along=MAX_ALONG, min_points=ALONG_MIN_POINTS)),
-        timings_seconds=dict(same_direction_pnp=t1 - t0, opposite_registration=t2 - t1, pose_graph=t3 - t2),
+                                   max_along=MAX_ALONG, min_points=ALONG_MIN_POINTS),
+                        along_road=dict(enabled=a.along_road, res=ra.RES, half_size=[ra.AL, ra.LAT], template_half=[ra.TAL, ra.TLAT],
+                                        z_range=[ra.ZMIN, ra.ZMAX], v_max=ra.VMAX, hp_sigma=ra.HP_SIGMA, min_peak=ra.MIN_PEAK,
+                                        max_second_ratio=ra.MAX_SECOND_RATIO, max_correction=ra.MAX_CORRECTION, sigma=ra.SIGMA)),
+        timings_seconds=dict(same_direction_pnp=t1 - t0, opposite_registration=t2 - t1, pose_graph=t3 - t2 - t_road,
+                             road_along=t_road),
         summary=dict(same_direction_loops=len(same), opposite_pairs=len(rows), opposite_accepted=len(acc), opposite_used=len(opp),
                      opposite_vertical_abs_median=float(np.median([abs(r['vertical']) for r in acc])) if acc else None,
                      opposite_lateral_abs_median=float(np.median([abs(r['lateral']) for r in acc])) if acc else None,
                      opposite_along_accepted=int(sum(r['along_accepted'] for r in rows)),
                      opposite_along_sym_median=float(np.nanmedian([r['along_sym'] for r in rows if r['along_accepted']]))
                      if any(r['along_accepted'] for r in rows) else None,
-                     pose_graph=pg),
+                     road_along_accepted=len(road_acc), road_along_used=len(road),
+                     road_along_median=float(np.median([r['road_along'] for r in road_acc])) if road_acc else None,
+                     road_along_abs_median=float(np.median([abs(r['road_along']) for r in road_acc])) if road_acc else None,
+                     pose_graph_p1=pg_p1, pose_graph=pg),
         submission=dict(check_returncode=chk.returncode, check_output=chk.stdout[-2000:] + chk.stderr[-2000:]))
     info_path.write_text(json.dumps(info, ensure_ascii=False, indent=2) + '\n')
     subprocess.run([sys.executable, str(ROOT / 'scripts/analyze_external_run.py'), str(run)])
     print('opposite pairs %d accepted %d used %d; same-direction loops %d; pose graph %s' % (
         len(rows), len(acc), len(opp), len(same), json.dumps(pg)))
+    if a.along_road:
+        print('road along: accepted %d used %d, median %+.3f' % (len(road_acc), len(road), info['summary']['road_along_median'] or 0))
     print('run:', run)
     print('submission check:', 'OK' if chk.returncode == 0 else 'FAILED', chk.stdout[-300:], chk.stderr[-300:])
 

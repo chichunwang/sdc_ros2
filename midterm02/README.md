@@ -2,17 +2,25 @@
 
 用前鏡頭影像與官方 LoGeR 點雲，估計 Track01／Track02 每張影像的 camera-to-world pose，提交 Kaggle（Sim(3) 對齊後 ATE，越低越好）。規則重點見 [AGENTS.md](AGENTS.md)，官方規則完整整理見 [doc/01](doc/01_COMPETITION_RULES_20261113.md)。
 
-## 目前狀態（2026-11-21）
+## 目前狀態（2026-11-22）
 
 | Track | 目前最佳（Public） | 檔案 | baseline |
 | --- | --- | --- | --- |
 | Track1（1314 張，有 IMU） | **D2** 0.068：DROID-SLAM＋我們估出的畸變校正 | `outputs/run/track01_full_2611161954/result_1.csv` | 0.955 |
-| Track2（4206 張、約 2.1 km，無 IMU） | **F1** 0.254：DROID＋閉環＋反向重訪約束＋全解析度 SIFT BA | `outputs/run/track02_full_2611172344/result_2.csv` | 0.658 |
+| Track2（4206 張、約 2.1 km，無 IMU） | **F1＋learned** 0.152：DROID＋閉環＋反向重訪約束＋全解析度 SIFT＋SuperPoint／LightGlue BA（`droid_ba-4`、E28） | `outputs/run/track02_full_2611190611/result_2.csv` | 0.658 |
 
-- **分數演進**：Track1 0.369 → 0.144 → 0.085（自寫 gslam＋BA）→ 0.068（D2）；Track2 3.318（D2）→ 2.481（D6）→ 1.466（D8）→ 0.457（P1）→ 0.254（F1）。
-- **11/18 之後的 Track2 實驗**（F2、MASt3R、P2、學習式特徵、D10、反向邊 σ 交叉驗證、`--weak-odom`、低視差深度先驗）都沒有比 F1 明顯更好。
-  其中 σ ×0.03（0.255，交叉驗證較好）與 `--weak-odom`（修掉物理上不可能的位姿，未提交）可當最終提交候選。
-- **最終提交候選、SHA256 與所有未解決的問題**：見 [doc/03](doc/03_GSLAM_DESIGN_AND_STATUS_20261116.md) 文末「目前遇到的問題（2026-11-21）」與「你接下來要做的事」。
+- **分數演進**：Track1 0.369 → 0.144 → 0.085（自寫 gslam＋BA）→ 0.068（D2）；Track2 3.318（D2）→ 2.481（D6）→ 1.466（D8）→ 0.457（P1）→ 0.254（F1）→ 0.242（F1＋weak）→ **0.152（F1＋learned）**。
+- **11/22 更正：學習式特徵（F1＋SuperPoint／LightGlue，`track02_full_2611190611`）Public 0.152，Track2 目前最佳**。
+  11/19 跑完時依反向重訪的橫向／垂直一致性判成「變差」而沒上傳；這類局部、兩趟相對的指標和評分方向相反
+  （評分對大範圍、沿線形狀敏感，學習式特徵帶來 5 倍的跨圈軌跡），**Track2 不再用局部指標決定取捨**。見 doc/03「學習式特徵被錯殺的教訓與下一步」。
+- **11/22：沿線方向（最弱的自由度）找到有效的獨立量測**——路面鳥瞰圖（P3，`scripts/road_along.py`、`opposite_pgo.py --along-road`）。
+  P 階段交叉驗證：留出配對沿線 RMS 0.787 → 0.300、橫向 0.198 → 0.167。但接上 BA（F3）後交叉驗證沒有比 F1＋weak 好
+  （F4 還顯著變差），**不採用**。見 doc/03「沿線方向：路面鳥瞰圖量測（P3）」。
+- **11/22 雙向交叉驗證（兩個 fold 輪流留出）**：**F1＋`--weak-odom`（`track02_full_2611200139`）沿線顯著優於 F1**、橫向垂直不變，
+  **Public 0.242**（F1 0.254），四個採用條件全部通過，目前當 Track2 第二份提交。×0.03 沿線較差、不再建議。
+- **11/22 其他 Track2 嘗試都不採用**：R1（BA 之後的路面沿線 pose graph，`scripts/road_pgo.py`）0.273、C1（分量融合，`scripts/component_fuse.py`）0.289。
+  路面沿線量測能抓出 > 0.5 的大錯，但有隨距離的系統偏差，不夠準到做 0.2–0.4 的細修。
+- **最終提交候選、SHA256 與所有未解決的問題**：見 [doc/03](doc/03_GSLAM_DESIGN_AND_STATUS_20261116.md) 文末「目前遇到的問題（2026-11-21）」與「你接下來要做的事（2026-11-22 更新）」；提交清單見 [deliverables/README.md](deliverables/README.md)。
 
 ## 文件導覽
 
@@ -22,12 +30,12 @@
 | [doc/03](doc/03_GSLAM_DESIGN_AND_STATUS_20261116.md) | gslam 設計、每個版本的做法與實驗數字（依日期）、目前問題、最終候選 |
 | [doc/04](doc/04_HANDOFF_PROMPT_20261116.md) | 11/16 的交接說明（歷史；現況以 doc/03 為準） |
 | [doc/05](doc/05_MANUAL_RUNS_20261118.md) | 手動跑各版本的命令（E、D、P1、F1 與變體）、RViz 重播、驗證腳本 |
-| [doc/06](doc/06_TRACK2_LEARNING_JOURNEY_20261118.md) | Track2 從 3.318 到 0.254 的推理過程，以及之後失敗的嘗試 |
+| [doc/06](doc/06_TRACK2_LEARNING_JOURNEY_20261118.md) | Track2 從 3.318 到 0.152 的推理過程，以及之後失敗的嘗試 |
 | [deliverables/README.md](deliverables/README.md) | 交付期限與內容 |
 
 ## 下一步（使用者）
 
-1. commit 目前的程式與文件（`droid_ba.py` droid_ba-5～8、`bundle.py`、`opposite_pgo.py`、`rviz_replay.py` 等尚未 commit）。
+1. commit 目前的程式與文件（`road_along.py`、`road_pgo.py`、`component_fuse.py`、`opposite_pgo.py` opposite_pgo-4、`droid_ba.py` droid_ba-9、`bundle.py` 等尚未 commit）。
 2. 11/26 09:00 前在 Kaggle 選定兩份最終提交、寄出簡報；12/03 前上傳 E3（見 [deliverables/README.md](deliverables/README.md)）。
 
 ## 開發歷程（2026-11-15～16）
@@ -49,6 +57,7 @@
 | `scripts/create_run.py` | 建立唯一 run 目錄並凍結程式快照、SHA、Git 差異 |
 | `scripts/check_submission.py` | 檢查提交 CSV 格式與 timestamp 是否與 sample 完全一致 |
 | `scripts/run_droid.py`、`scripts/opposite_pgo.py`、`scripts/droid_ba.py` | D 系列（DROID）、P1（反向重訪約束）、F1（DROID＋SIFT BA）；參數在各檔開頭或 `EXPERIMENTS` |
+| `scripts/road_along.py`、`scripts/road_pgo.py`、`scripts/component_fuse.py` | 路面鳥瞰圖沿線量測（P3）、BA 之後的路面 pose graph（R1）、分量融合（C1）；都是研究用，正式結果不用 |
 | `scripts/analyze_external_run.py`、`scripts/rviz_replay.py` | 外部系統 run 的 analysis 圖表；把跑完的 run 重播到 RViz |
 | `docker/{droid,mast3r,vggt,depth}/` | 外部模型的一次性容器（`run.sh`） |
 | `tests/` | 工具與算法的單元測試 |
@@ -65,7 +74,7 @@
 cd ~/sdc_ros2/midterm02          # 依你 Ubuntu 上的 repo 位置調整，需在 midterm02/main 分支
 ./scripts/dev.sh build
 ./scripts/dev.sh up
-./scripts/dev.sh test             # 單元測試（tests/，47 項）
+./scripts/dev.sh test             # 單元測試（tests/，49 項）
 ./scripts/dev.sh shell            # 進入容器
 ```
 
