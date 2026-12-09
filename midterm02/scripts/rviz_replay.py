@@ -7,6 +7,7 @@
 畫對照 run（預設是 Track2 目前最佳 F1），先 Sim(3) 對齊到這個 run。只讀取檔案，不改任何結果。
 
     ./scripts/dev.sh replay outputs/run/<run> [--ref outputs/run/<對照 run>] [--step 2] [--fps 8] [--start 1550 --end 1750]
+    [--mast3r outputs/run/<MASt3R match run>]   # 特徵面板改成「去程｜回程」並排與跨趟匹配；影像文字加上和對照 run 的差（公尺）
 
 點雲尺度：Track2 的 DROID 系列單位＝相機高度正規化的 LoGeR，所以每幀點雲乘 D8 的 depth_scale，
 再乘「這個 run 的路長 ÷ D8 路長」；其他情況只乘路長比（以對照 run 為準），只影響顯示。
@@ -38,16 +39,70 @@ def path_len(T):
     return float(np.sum(np.linalg.norm(np.diff(T[:, :3, 3], axis=0), axis=1)))
 
 
-def find_edges(run):
-    """run 自己或來源鏈（parameters.source_run）上的第一個 debug/edges.npz。"""
+def find_edges(run, name='edges.npz'):
+    """run 自己或來源鏈（parameters.source_run）上的第一個 debug/<name>。"""
     for _ in range(6):
-        if (run / 'debug' / 'edges.npz').exists():
-            return run / 'debug' / 'edges.npz'
+        if (run / 'debug' / name).exists():
+            return run / 'debug' / name
         src = json.loads((run / 'test_info.json').read_text()).get('parameters', {}).get('source_run')
         if not src:
             return None
         run = ROOT / src
     return None
+
+
+class PairView:
+    """MASt3R 相向配對的「去程 a｜回程 b」並排影像（去畸變），畫出信心 > conf 的跨趟匹配，附上該配對的量測。"""
+
+    def __init__(self, match_run, measure_csv, ds, conf):
+        import pickle
+        with open(match_run / 'debug' / 'opp_mast3r_tracks.pkl', 'rb') as fh:
+            tr = pickle.load(fh)
+        self.K, self.dist = np.array(tr['meta']['K']), np.array(tr['meta']['dist'])
+        self.hood = tr['meta'].get('hood_row')
+        self.pairs = sorted(tr['pairs'], key=lambda p: p['a'])
+        self.a = np.array([p['a'] for p in self.pairs])
+        self.meas = {}
+        if measure_csv is not None:
+            for r in csv.DictReader(open(measure_csv)):
+                self.meas[(int(r['a']), int(r['b']))] = r
+        self.ds, self.conf, self.cache = ds, conf, {}
+
+    def latest(self, i, a0):
+        """frame i 之前（含）最近的一個配對的並排影像；沒有則 None。"""
+        k = np.searchsorted(self.a, i, side='right') - 1
+        if k < 0 or self.a[k] < a0:
+            return None
+        if k not in self.cache:
+            self.cache = {k: self.render(self.pairs[k])}
+        return self.cache[k]
+
+    def render(self, p):
+        import cv2
+        a, b = p['a'], p['b']
+        ims = [cv2.undistort(self.ds.load_image(f), self.K, self.dist, None, self.K) for f in (a, b)]
+        h, w = ims[0].shape[:2]
+        out = np.hstack([cv2.resize(x, None, fx=0.5, fy=0.5) for x in ims])
+        m = p['conf'][a] > self.conf
+        pa, pb, cf = p['obs'][a][m] / 2, p['obs'][b][m] / 2, p['conf'][a][m]
+        for k in range(0, len(pa), max(1, len(pa) // 250)):
+            c = (0, 220, 0) if cf[k] > 3 else ((0, 220, 220) if cf[k] > 2 else (0, 140, 255))
+            x0, x1 = (int(pa[k, 0]), int(pa[k, 1])), (int(pb[k, 0] + w / 2), int(pb[k, 1]))
+            cv2.line(out, x0, x1, c, 1, cv2.LINE_AA)
+            cv2.circle(out, x0, 2, c, -1)
+            cv2.circle(out, x1, 2, c, -1)
+        if self.hood:
+            cv2.line(out, (0, int(self.hood / 2)), (out.shape[1], int(self.hood / 2)), (0, 0, 255), 1)
+        r = self.meas.get((a, b), {})
+        g = lambda key: ('%+.2f' % float(r[key])) if r.get(key) not in (None, '') else '-'
+        lines = ['MASt3R facing pair  a=%d (outbound, left) | b=%d (return, right)' % (a, b),
+                 'cross matches conf>%.1f: %d   (green >3, yellow >2, orange >%.1f)' % (self.conf, int(m.sum()), self.conf),
+                 'measured on source P1: along %s  lateral %s  vertical %s m  yaw %s deg' % (g('along'), g('lateral'), g('vertical'), g('yaw_deg')),
+                 'npts %s  med_px_b %s  accepted %s  used %s' % (r.get('npts', '-'), r.get('med_px_b', '-')[:4], r.get('accepted', '-'), r.get('used', '-'))]
+        for n, text in enumerate(lines):
+            cv2.putText(out, text, (8, 24 + 24 * n), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 0), 4, cv2.LINE_AA)
+            cv2.putText(out, text, (8, 24 + 24 * n), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 1, cv2.LINE_AA)
+        return out
 
 
 def main():
@@ -64,6 +119,10 @@ def main():
     ap.add_argument('--note', action='append', help='影像上多加一行說明（可重複）')
     ap.add_argument('--start', type=int, default=0, help='只播這一段（frame，含）')
     ap.add_argument('--end', type=int, default=None, help='只播到這一幀（不含）；預設到最後')
+    ap.add_argument('--mast3r', default=None, help='MASt3R 相向配對的 match run（有 debug/opp_mast3r_tracks.pkl）：'
+                                                   '特徵影像改成「去程｜回程」並排與跨趟匹配')
+    ap.add_argument('--mast3r-conf', type=float, default=1.5)
+    ap.add_argument('--route-m', type=float, default=2100.0, help='顯示和對照 run 的差時，把路長換成公尺（Track2 約 2.1 km）')
     a = ap.parse_args()
     run = (ROOT / a.run) if not Path(a.run).is_absolute() else Path(a.run)
     info = json.loads((run / 'test_info.json').read_text())
@@ -108,6 +167,19 @@ def main():
         pairs = np.concatenate([E['same_ij'], E['opp_ij']]).astype(np.int64)
         pairs = pairs[(pairs.min(1) >= a0) & (pairs.max(1) < a1)]
 
+    pv = None
+    if a.mast3r:
+        mrun = (ROOT / a.mast3r) if not Path(a.mast3r).is_absolute() else Path(a.mast3r)
+        pv = PairView(mrun, find_edges(run, 'opp_mast3r_measure.csv'), ds, a.mast3r_conf)
+    # 和對照 run 的差（公尺，這個 run 的前進／左／上方向），只用於文字
+    m_per_unit = a.route_m / max(path_len(T), 1e-9)
+    fwd = np.gradient(T[:, :3, 3], axis=0)
+    fwd /= np.maximum(np.linalg.norm(fwd, axis=1, keepdims=True), 1e-9)
+    upv = -T[:, :3, 1]
+    upv -= (upv * fwd).sum(1, keepdims=True) * fwd
+    upv /= np.linalg.norm(upv, axis=1, keepdims=True)
+    left = np.cross(upv, fwd)
+
     viz = VizStream(a.rviz, ds.K, (ds.camera_info['width'], ds.camera_info['height']))
     vcfg = dict(max_depth_m=15.0, frame_point_step=2, keyframe_point_step=6)
     kf_idx = list(range(a0, a1, a.kf_every))
@@ -122,7 +194,18 @@ def main():
         sc = hs[i] * g
         vx, vc = viz.color_cloud(xyz, rgb, vcfg['max_depth_m'], vcfg['frame_point_step'])
         lines = ['%s  %s' % (run.name, info.get('experiment')), 'frame %d / %d' % (i, len(T) - 1)] + (a.note or [])
+        if R_ref is not None:
+            d = (R_ref[i, :3, 3] - T[i, :3, 3]) * m_per_unit
+            lines.append('ref - this [m]: fwd %+.2f  left %+.2f  up %+.2f' % (d @ fwd[i], d @ left[i], d @ upv[i]))
         ann = VizStream.annotate(img, None, None, None, None, lines) if img is not None else None
+        if pv is not None:
+            pimg = pv.latest(i, a0)
+            if pimg is not None:
+                ann = pimg.copy()
+                for n, text in enumerate(lines[1:][::-1]):
+                    y = ann.shape[0] - 12 - 24 * n
+                    cv2.putText(ann, text, (8, y), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 0), 4, cv2.LINE_AA)
+                    cv2.putText(ann, text, (8, y), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 1, cv2.LINE_AA)
         viz.frame(dict(idx=i, tracking_status='replay'), T[i], R_ref[i] if R_ref is not None else T[i], img, ann,
                   vx * sc, vc)
         while sent_kf < len(kf_idx) and kf_idx[sent_kf] <= i:

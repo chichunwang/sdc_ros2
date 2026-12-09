@@ -2,6 +2,18 @@
 
 用前鏡頭影像與官方 LoGeR 點雲，估計 Track01／Track02 每張影像的 camera-to-world pose，提交 Kaggle（Sim(3) 對齊後 ATE，越低越好）。規則重點見 [AGENTS.md](AGENTS.md)，官方規則完整整理見 [doc/01](doc/01_COMPETITION_RULES_20261113.md)。
 
+## 最終成績（2026-11-26，Private 公布）
+
+| Track | 選定提交（run） | Public | Private | 排名 |
+| --- | --- | --- | --- | --- |
+| Track1 | D2 `track01_full_2611161954` | 0.068 | **0.063**（所有 Track1 提交中最好） | **第 1 名** |
+| Track2 | F1＋learned `track02_full_2611190611` | 0.152 | 0.547 | **第 2 名** |
+
+- Track2 所有提交中 Private 最好的是**沒選到的** guided（`track02_full_2611230042`，Public 0.154 → **Private 0.419**），比選定的好 0.128 m。
+  兩者 Public 只差 0.002；在 Public 以外的 90% 路線上兩條軌跡差 0.23–0.26 m，但當時的 MASt3R 裁判在沿線、橫向都分不出顯著差異，我們把「不顯著」讀成「沒增益」。
+  檢討與教訓見 doc/03「Private 成績公布後的檢討」，圖 `outputs/run/track02_full_2611230042/analysis/10_private_postmortem.png`。
+- 下一步：E3 報告（12/03 23:59）要放 Private 成績；若要把每個版本的 Private 放進消融表，需要使用者從 Kaggle 抄下各次提交的 Private 分數。
+
 ## 目前狀態（2026-11-22）
 
 | Track | 目前最佳（Public） | 檔案 | baseline |
@@ -32,6 +44,7 @@
 | [doc/05](doc/05_MANUAL_RUNS_20261118.md) | 手動跑各版本的命令（E、D、P1、F1 與變體）、RViz 重播、驗證腳本 |
 | [doc/06](doc/06_TRACK2_LEARNING_JOURNEY_20261118.md) | Track2 從 3.318 到 0.152 的推理過程，以及之後失敗的嘗試 |
 | [deliverables/README.md](deliverables/README.md) | 交付期限與內容 |
+| [gaussian_splatting/README.md](gaussian_splatting/README.md) | 子專案：用最佳 pose 做 Gaussian splatting 場景重建（自己的程式、容器、輸入與輸出）；held-out PSNR Track1 29.85 dB、Track2（5 個空間分塊合併）28.21 dB |
 
 ## 下一步（使用者）
 
@@ -53,6 +66,7 @@
 | 位置 | 用途 |
 | --- | --- |
 | `vslam/` | 我們的 SLAM 程式（從 starter 複製後修改）；參數集中在 Python 檔 |
+| `gaussian_splatting/` | 獨立子專案：Gaussian splatting 場景重建（見其 README）；只讀 `data/`，輸出在自己的 `outputs/` |
 | `Dockerfile`、`docker-compose.yml`、`scripts/dev.sh` | Ubuntu 專用容器 `midterm02_vslam` |
 | `scripts/create_run.py` | 建立唯一 run 目錄並凍結程式快照、SHA、Git 差異 |
 | `scripts/check_submission.py` | 檢查提交 CSV 格式與 timestamp 是否與 sample 完全一致 |

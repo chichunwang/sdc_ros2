@@ -1,0 +1,14 @@
+{
+  "poses.csv": {
+    "source": "midterm02/outputs/run/track02_full_2611230042/result_2.csv",
+    "sha256": "6c154921e1f83ffca7b979bc915ef9d3762676a84018d22d9700ecf299570b7a"
+  },
+  "pose_run_test_info.json": {
+    "source": "midterm02/outputs/run/track02_full_2611230042/test_info.json",
+    "sha256": "a1db80d7cd054f7d152f2b571c1560ccb045dbffa40391928511194503c3c04e"
+  },
+  "metric_ref.csv": {
+    "source": "midterm02/outputs/run/track02_full_2611172248/result_2.csv",
+    "sha256": "cea4566562fb4bdf39599986f80fcf6e5dbe4fd86b6ad129b531429e1a39f797"
+  }
+}

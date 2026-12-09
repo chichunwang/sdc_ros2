@@ -14,13 +14,14 @@ F1 把兩者接起來：BA 初值與相鄰幀邊（鬆，只固定尺度、撐�
 深度因子（bundle.depth 的設定，含逐幀 LoGeR 尺度 s_i）只加在這些軌跡上，其他軌跡完全照舊。靜止／剛起步的幀因此有自己的 SIFT 觀測，
 不必借 DROID 的邊（Track1 E18 對所有觀測加深度因子曾讓 IMU 殘差變差，所以這裡只加在原本會被丟掉的軌跡上）。
 
---droid-rot SIGMA（droid_ba-10，開發中；staged copy of droid_ba.py while a Track2 run uses the original）：
-相鄰幀 DROID 邊的旋轉標準差改成 SIGMA rad（平移維持 bundle.odom_trans_sigma_m 的鬆值）。原本旋轉也是刻意放鬆的 0.01 rad，
-BA 的航向因此完全由特徵決定。Track1 的三角帽（outputs/cache/dev120、dev125）：DROID 每幀轉角雜訊約 7 millideg（1.2e-4 rad），
-2–20 s 的航向增量雜訊 ≤ 40 millideg；BA 類（E22、F1＋learned）是 90–300 millideg，比陀螺儀（55–170）還差，
-而且鳥瞰圖上 F1＋learned 與 D2 每圈在同一處差約 6 cm 橫向（dev124）。假說：讓 BA 的航向貼近 DROID、步長仍由特徵決定，迴圈形狀較準。
-預設不加時輸出與 droid_ba-9 相同。
+--road-height（droid_ba-12，scripts/road_height.py）：路面單應性量到的相機高度當沿線尺度的弱約束。相機離路面的高度固定，
+相鄰 4 幀的路面位移只取決於「平移／高度」；在輸入位姿上量每段的高度 h_k，h_k／中位數就是那段的局部尺度誤差
+（Track2 所有估計器在 frame 1425、2625、3075 都偏長 2.5–3%，dev134–dev137）。每段加一條只約束相機前進方向平移（tz）的邊，
+目標＝輸入的相對位姿、平移乘 H／h_k，σ＝量測本身的散佈（由資料估計）× 步長；旋轉、橫向、垂直不約束。不加時輸出與 droid_ba-11 相同。
 
+E29_learned_*（droid_ba-11，gslam/params.py）：學習式特徵的延伸，每個只改 E28 的一件事——同向重訪影像對（revisit）、
+跳幀配對（skip3）、ALIKED、8192 個特徵點、用學習式描述子做投影引導補觀測（guided）。重訪候選與 guided 的半徑用「相鄰幀步長中位數」
+當單位（不依賴輸入位姿的尺度單位）。沒有用這些實驗時輸出與 droid_ba-9 相同。
 --opp-ground-sigma-scale（droid_ba-9，交叉驗證用）：--opp-sigma-scale 0.03 把俯仰、側傾、橫向、垂直一起綁緊，
 雙向交叉驗證（dev91）橫向、垂直好約 0.03，沿線卻變差。假說：彎道上橫向會牽動 GICP 量不到的沿線；俯仰、側傾、垂直
 由地面決定、與沿線無關。這個選項只乘俯仰、側傾、垂直（rx、rz、ty），橫向不變，用來檢驗這個假說。預設 1.0 時輸出與 droid_ba-8 相同。
@@ -66,6 +67,19 @@ def load_poses(fn):
     return [r[0] for r in rows], np.array([[float(x) for x in r[1:]] for r in rows]).reshape(-1, 4, 4)
 
 
+def revisit_candidates(T, rcfg):
+    """Same-direction revisits from the input poses (camera-to-world): frame pairs more than lap_gap_frames apart whose
+    camera centres are within radius_steps median frame steps and whose optical axes differ by <= max_angle_deg."""
+    from scipy.spatial import cKDTree
+    X, Z = T[:, :3, 3], T[:, :3, 2]
+    step = float(np.median(np.linalg.norm(np.diff(X, axis=0), axis=1)))
+    pairs = cKDTree(X).query_pairs(rcfg['radius_steps'] * step, output_type='ndarray')
+    pairs = np.sort(pairs, axis=1)
+    keep = (pairs[:, 1] - pairs[:, 0] > rcfg['lap_gap_frames']) & \
+        (np.einsum('ij,ij->i', Z[pairs[:, 0]], Z[pairs[:, 1]]) >= np.cos(np.radians(rcfg['max_angle_deg'])))
+    return sorted(map(tuple, pairs[keep].tolist())), step
+
+
 def main():
     import gtsam
     from gslam import bundle, params as params_mod
@@ -86,8 +100,8 @@ def main():
                     help='（無效，留作紀錄）只把缺相鄰 SIFT 配對的相鄰幀邊改用 DROID 實際精度的標準差（GAP_ODOM_SIGMA）')
     ap.add_argument('--low-parallax-depth', action='store_true',
                     help='視差 < min_parallax_deg 的軌跡不丟：用 LoGeR 深度放初值並只對它們加深度因子（droid_ba-8）')
-    ap.add_argument('--droid-rot', type=float, default=None,
-                    help='相鄰幀 DROID 邊的旋轉標準差（rad），平移不變（droid_ba-10）；預設沿用 bundle.odom_rot_sigma_rad')
+    ap.add_argument('--road-height', action='store_true',
+                    help='加上路面單應性相機高度的沿線尺度邊（scripts/road_height.py，在 --from 的位姿上量）')
     ap.add_argument('--weak-odom', action='store_true',
                     help='BA 篩選後兩幀沒有任何共同軌跡的相鄰幀邊，改用 DROID 實際精度的標準差（GAP_ODOM_SIGMA）')
     a = ap.parse_args()
@@ -106,10 +120,19 @@ def main():
     info_path = run / 'test_info.json'
     info = json.loads(info_path.read_text())
     t0 = time.time()
+    if a.road_height:
+        # along-track scale edges from the road-plane homography, measured on the input poses (scripts/road_height.py);
+        # measured first, before any GPU model is loaded (the measurement forks worker processes)
+        import road_height as rh
+        road_m = rh.measure(T, ts, data, sinfo['parameters']['calibration'], vmax=875 if int(track) == 1 else 870,
+                            log=lambda x: print(x, flush=True))
+        (run / 'debug').mkdir(exist_ok=True)
+        np.savez(run / 'debug' / 'road_height.npz', **road_m)
     K, _, kpts, links, _ = bundle.load_input(bsrc / 'debug' / 'bundle_input.npz')
     if len(kpts) != len(T):
         raise SystemExit('BA 輸入 %d 幀與位姿 %d 幀不一致' % (len(kpts), len(T)))
     learned = None
+    descs = None
     lcfg = cfg.get('learned') or {}
     if lcfg.get('enabled'):
         # 學習式特徵軌跡（gslam/learned_tracks.py）：在 BA 輸入的同一組影像對（相鄰幀＋非相鄰的閉環／跨圈對）上
@@ -118,8 +141,23 @@ def main():
         from gslam import learned_tracks
         extra = sorted({(int(x), int(y)) for x, y, _ in links if y - x > 1})
         img = lambda j: cv2.imread(str(data / 'images' / ('%s.jpg' % ts[j])), cv2.IMREAD_COLOR)
-        lk, ll, learned = learned_tracks.build(img, len(T), extra, K, lcfg, seed=p['seed'],
-                                               log=lambda m: print(m, flush=True))
+        rcfg = lcfg.get('revisit') or {}
+        rv = None
+        if rcfg.get('enabled'):
+            rv, rv_step = revisit_candidates(T, rcfg)
+            print('revisit candidates: %d pairs (radius %.1f steps × median step %.4f), %d frames' % (
+                len(rv), rcfg['radius_steps'], rv_step, len({k for q in rv for k in q})), flush=True)
+        guided_on = bool((cfg.get('guided') or {}).get('enabled'))
+        res = learned_tracks.build(img, len(T), extra, K, lcfg, seed=p['seed'], log=lambda m: print(m, flush=True),
+                                   revisit_pairs=rv, poses=T, keep_descriptors=guided_on)
+        lk, ll, learned = res[:3]
+        if guided_on:
+            # guided_observations needs one descriptor per merged feature: SIFT rows get zeros (similarity 0, never accepted)
+            ld = res[3]
+            dim = next(d.shape[1] for d in ld if d is not None)
+            descs = [np.vstack([np.zeros((len(ks), dim), np.float16), d if d is not None else np.zeros((0, dim), np.float16)])
+                     for ks, d in zip(kpts if lcfg['combine_sift'] else [np.zeros((0, 2))] * len(lk), ld)]
+            del res, ld
         kpts, links = learned_tracks.merge(kpts, links, lk, ll) if lcfg['combine_sift'] else (lk, ll)
     esrc = src if a.edges_from is None else ((ROOT / a.edges_from) if not Path(a.edges_from).is_absolute() else Path(a.edges_from))
     E = dict(np.load(esrc / 'debug' / 'edges.npz'))
@@ -151,9 +189,7 @@ def main():
                          lateral_abs_median=float(np.median([abs(r['lateral']) for r in acc])) if acc else None)
         print('remeasured opposite: %s' % json.dumps(remeasure), flush=True)
     sig = lambda r, t: np.array([r, r, r, t, t, t], dtype=np.float64)
-    odo = gtsam.noiseModel.Diagonal.Sigmas(sig(a.droid_rot or cfg['odom_rot_sigma_rad'], cfg['odom_trans_sigma_m']))
-    if a.droid_rot:
-        print('droid rot: 相鄰幀邊旋轉 σ %.2e rad（原 %.2e）、平移 σ %s' % (a.droid_rot, cfg['odom_rot_sigma_rad'], cfg['odom_trans_sigma_m']), flush=True)
+    odo = gtsam.noiseModel.Diagonal.Sigmas(sig(cfg['odom_rot_sigma_rad'], cfg['odom_trans_sigma_m']))
     robust = lambda s: gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Huber.Create(g['huber_k']),
                                                       gtsam.noiseModel.Diagonal.Sigmas(np.asarray(s, dtype=np.float64)))
     between = [(i - 1, i, np.linalg.inv(T[i - 1]) @ T[i], odo) for i in range(1, len(T))]
@@ -203,7 +239,17 @@ def main():
         between += [(int(i), int(j), Z, opp_noise) for (i, j), Z in zip(E['opp_ij'], E['opp_T'])]
     else:
         between += [(int(i), int(j), Z, robust(s)) for (i, j), Z, s in zip(E['opp_ij'], E['opp_T'], opp_sigma)]
-    out, binfo = bundle.run(K, list(T), kpts, links, between, cfg, depths=depths)
+    road = None
+    if a.road_height:
+        edges, road = rh.factors(T, road_m, gtsam, g['huber_k'])
+        between += edges
+        road.update(calib_from=str(src.relative_to(ROOT)))
+        print('road height edges: %s' % json.dumps(road), flush=True)
+    gcfg = cfg.get('guided') or {}
+    if gcfg.get('enabled') and 'radius_steps' in gcfg:   # guided radius / depth in median frame steps -> pose units
+        step = float(np.median(np.linalg.norm(np.diff(T[:, :3, 3], axis=0), axis=1)))
+        cfg = dict(cfg, guided=dict(gcfg, radius_m=gcfg['radius_steps'] * step, max_depth_m=gcfg['max_depth_steps'] * step))
+    out, binfo = bundle.run(K, list(T), kpts, links, between, cfg, depths=depths, descs=descs)
     t1 = time.time()
     with open(run / result_name, 'w', newline='') as f:
         w = csv.writer(f)
@@ -220,17 +266,17 @@ def main():
     info.update(status='success' if chk.returncode == 0 and binfo.get('status') == 'ok' else 'failed',
                 experiment=('F2_droid_sift_ba_remeasured' if a.remeasure_opposite else 'F1_droid_sift_ba') + ('_learned' if learned else '') + ('_weakodom' if a.weak_odom else ('_gapodom' if a.gap_odom else '')) + ('_lpdepth' if a.low_parallax_depth else '')
                 + ('_oppground%g' % a.opp_ground_sigma_scale if a.opp_ground_sigma_scale != 1.0 else '')
-                + ('_droidrot%g' % a.droid_rot if a.droid_rot else '')
-                + ('_holdout' if a.holdout else ''),
-                version='droid_ba-10', frame_count=len(ts),
+                + ('_roadh' if a.road_height else '')
+                + ('_holdout' if a.holdout else '')
+                + (('_' + a.experiment[len('E29_learned_'):]) if a.experiment.startswith('E29_learned_') else ''),
+                version='droid_ba-12' if a.road_height else 'droid_ba-11', frame_count=len(ts),
                 parameters=dict(source_run=str(src.relative_to(ROOT)), source_result_sha256=digest(src / result_name),
                                 ba_input_run=str(bsrc.relative_to(ROOT)),
                                 ba_input_sha256=digest(bsrc / 'debug' / 'bundle_input.npz'),
                                 edges_from=str(esrc.relative_to(ROOT)), remeasure_opposite=remeasure, opp_sigma_scale=a.opp_sigma_scale,
                                 opp_ground_sigma_scale=a.opp_ground_sigma_scale,
-                                droid_rot_sigma_rad=a.droid_rot, script='scripts/droid_ba_next.py',
                                 gap_odom=dict(sigma=list(GAP_ODOM_SIGMA), frames=gaps, rule='weak' if a.weak_odom else 'gap') if gaps else None,
-                                low_parallax_depth=lp_info,
+                                low_parallax_depth=lp_info, road_height=road, script='droid_ba_next.py',
                                 bundle_params_from=a.experiment, bundle=cfg, graph=g),
                 timings_seconds=dict(bundle=t1 - t0),
                 summary=dict(edges=dict(odometry=len(T) - 1, same_direction=int(len(E['same_ij'])), opposite=int(len(E['opp_ij']))),

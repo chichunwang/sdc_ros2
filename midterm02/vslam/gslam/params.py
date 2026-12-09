@@ -176,6 +176,9 @@ PARAMS = dict(
                            rot_sigma_deg=0.5, trans_sigma_m=0.15, huber_k=None),
         guided=dict(enabled=False, radius_m=5.0, max_angle_deg=30.0, search_px=3.0, min_similarity=0.85,
                     similarity_margin=0.05, max_depth_m=40.0, lap_gap_frames=200),
+        # 孔徑模型（gslam/aperture.py）：依特徵附近的結構張量給重投影誤差方向性的權重。梯度方向維持 pixel_sigma，
+        # 沿線條方向放大成 pixel_sigma × sqrt(λ1/λ2)，上限 max_ratio 倍。sigma_d：取梯度前的平滑；sigma_w：張量的高斯窗
+        aperture=dict(enabled=False, sigma_d=1.0, sigma_w=3.0, max_ratio=10.0, min_lambda=1.0),
         rounds=2,
         max_iterations=40, relative_error_tol=1e-5,
         prior_sigma=1e-4,
@@ -284,6 +287,53 @@ EXPERIMENTS = {
         'runtime.prefetch_workers': 0},
 }
 EXPERIMENT = 'E9_full'
+
+
+def _learned_variant(learned=None, **paths):
+    """E28 (self-calibration + SuperPoint/LightGlue merged with SIFT) with some bundle.learned fields or other paths changed."""
+    e = copy.deepcopy(EXPERIMENTS['E28_selfcalib_height_learned'])
+    e['bundle.learned'].update(learned or {})
+    e.update(paths)
+    return e
+
+
+# E29: what the learned tracks can still add (Track2, scripts/droid_ba.py; each one change against E28, Public 0.152).
+# revisit：E28 matches only 178 cross-pass image pairs (333 frames) although 5141 same-direction revisit pairs lie within
+#   about 2 m and 30 deg (1330 frames, outputs/cache/dev120).  Cross-pass tracks are what tie the passes together, and the
+#   score follows the large-scale shape.  Candidates come from the input poses; the radius is in median frame steps
+#   (unit-free: 4 steps ≈ 2 m on Track2); every new pair also has to agree with the pose's relative rotation (max_rot_deg).
+_REVISIT = dict(enabled=True, radius_steps=4.0, max_angle_deg=30.0, lap_gap_frames=300, max_rot_deg=3.0)
+EXPERIMENTS.update({
+    'E29_learned_revisit': _learned_variant(dict(revisit=_REVISIT)),
+    # Longer baselines inside a pass (pairs i-2, i-3): depth of forward-looking points and the step length better
+    # constrained.  SIFT skip pairs once hurt (along-epipolar mismatches, doc/03); LightGlue matches with context.
+    'E29_learned_skip3': _learned_variant(dict(skip_frames=3)),
+    'E29_learned_aliked': _learned_variant(dict(extractor='aliked')),
+    # Track building drops a whole track when it ends up with two features in one frame (resolve_conflicts False).  More
+    # image pairs (revisit, skip3) made more such conflicts: raw tracks 1.65 M -> 1.44 M / 1.21 M, cross-pass tracks only
+    # +4 % / halved.  resolve_conflicts True merges matches in order of frame gap (adjacent first) and skips only the
+    # match that would create the conflict.  _resolve alone measures what the resolution itself does to E28.
+    'E29_learned_resolve': _learned_variant(**{'bundle.resolve_conflicts': True}),
+    'E29_learned_revisit_resolve': _learned_variant(dict(revisit=_REVISIT), **{'bundle.resolve_conflicts': True}),
+    'E29_learned_skip3_resolve': _learned_variant(dict(skip_frames=3), **{'bundle.resolve_conflicts': True}),
+    'E29_learned_kp8192': _learned_variant(dict(max_keypoints=8192)),
+    # Projection-guided observations with the learned descriptors (SIFT rows get zero descriptors and never match).
+    # Radius / depth in median frame steps like revisit (10 ≈ 5 m, 80 ≈ 40 m: the E17 values).  Thresholds from the
+    # descriptor statistics (outputs/cache/dev121, Track2 1000-1060): SuperPoint descriptors of keypoints 4-8 px apart
+    # are nearly as similar as true matches (median 0.87 vs 0.94; they come from a 1/8-resolution map), so the descriptor
+    # cannot reject a slightly wrong keypoint and geometry has to: search_px 2 = the BA's 95 % reprojection error
+    # (keypoints are >= 4 px apart, so at most one candidate is that close); min_similarity 0.80 keeps 90 % of true ones.
+    'E29_learned_guided': _learned_variant(**{'bundle.guided': dict(
+        enabled=True, radius_steps=10.0, max_angle_deg=30.0, search_px=2.0, min_similarity=0.80, similarity_margin=0.05,
+        max_depth_steps=80.0, lap_gap_frames=200)}),
+    # Aperture model (2026-11-25): the MASt3R facing pairs that moved the trajectory most were matched only on the double
+    # yellow line, where a slide along the line is invisible.  The same holds in the BA itself: 21 % of SuperPoint and
+    # 12 % of SIFT features lie on line-like structure (lambda2/lambda1 < 0.1), 9 % / 6 % on lines that run along the
+    # forward flow, i.e. exactly the direction that fixes depth and the along-track scale (outputs/cache/dev152).
+    # Reprojection residuals get the Lucas-Kanade covariance shape S^-1 (normalised: across-line sigma unchanged).
+    'E29_learned_aperture': _learned_variant(**{'bundle.aperture': dict(
+        enabled=True, sigma_d=1.0, sigma_w=3.0, max_ratio=10.0, min_lambda=1.0)}),
+})
 
 
 def load(experiment=None):

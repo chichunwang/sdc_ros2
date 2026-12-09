@@ -299,8 +299,10 @@ def _order_calibration_last(gtsam, graph, n_poses, ckey):
     return ordering if ordering.size() == graph.keys().size() else None
 
 
-def solve(K, poses, obs_track, obs_frame, uv, X, between, cfg, log=print, rel_sigma=None, extra=None, calib=None):
+def solve(K, poses, obs_track, obs_frame, uv, X, between, cfg, log=print, rel_sigma=None, extra=None, calib=None,
+          obs_info=None):
     """GTSAM LM。between：[(i, j, T_rel(4×4), noise model)]；rel_sigma：各觀測的像素標準差倍數（None = 全部 1）；
+    obs_info：各觀測的正規化資訊矩陣 [a11, a12, a22]（gslam/aperture.py；None = 等向），不可與 rel_sigma 同時使用；
     extra：fn(graph, n_poses)，再往圖裡加其他因子（例如 LoGeR 距離因子；3D 點的 key = n_poses + 軌跡編號）。
     calib：dict(value=[fx, fy, s, cx, cy, k1, k2, p1, p2], sigmas=[...])——相機內參與畸變也當變數一起解（自校正，
     GTSAM Cal3DS2，key = n_poses + 軌跡數）；None = 內參固定為 K 的針孔模型。
@@ -313,7 +315,16 @@ def solve(K, poses, obs_track, obs_frame, uv, X, between, cfg, log=print, rel_si
     def make_pixel(scale):
         return gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Huber.Create(cfg['huber_k']),
                                               gtsam.noiseModel.Isotropic.Sigma(2, cfg['pixel_sigma'] * scale))
-    if rel_sigma is None:
+    if obs_info is not None:
+        # 孔徑模型：資訊矩陣量化成（角度 5°、λ2/λ1 的 log10 每 0.1）一級，同一級共用一個 noise model
+        from . import aperture
+        if rel_sigma is not None:
+            raise ValueError('obs_info 與 rel_sigma 不能同時使用')
+        level, reps = aperture.quantize(np.asarray(obs_info, dtype=np.float64))
+        huber = gtsam.noiseModel.mEstimator.Huber.Create(cfg['huber_k'])
+        models = [gtsam.noiseModel.Robust.Create(huber, gtsam.noiseModel.Gaussian.Information(
+            np.array([[r[0], r[1]], [r[1], r[2]]]) / cfg['pixel_sigma'] ** 2)) for r in reps]
+    elif rel_sigma is None:
         level = np.zeros(len(obs_track), dtype=np.int64)
         models = [make_pixel(1.0)]
     else:   # 量化成 0.05 一級，同一級共用一個 noise model
@@ -384,8 +395,11 @@ def reprojection(K, poses, obs_track, obs_frame, uv, X, dist=None):
     return np.linalg.norm(proj - uv, axis=1), z
 
 
-def run(K, poses, kpts, links, between, cfg, log=print, sizes=None, descs=None, depths=None, imu_windows=None):
+def run(K, poses, kpts, links, between, cfg, log=print, sizes=None, descs=None, depths=None, imu_windows=None,
+        aniso=None):
     """完整流程。poses：每幀初始位姿（camera-to-world）；kpts：每幀特徵像素座標；links：特徵匹配；
+    aniso：每幀每個特徵的正規化資訊矩陣 [a11, a12, a22]（gslam/aperture.structure_info；有給且 cfg['aperture'] 開啟時，
+    重投影誤差依影像結構給方向性的權重，丟觀測的門檻也改用同一個加權誤差）；
     sizes：每幀特徵的 SIFT 尺度（可省略；有給且 cfg['size_weight'] 開啟時，依尺度給每個觀測不同的權重）；
     descs：每幀描述子（可省略；有給且 cfg['guided'] 開啟時，BA 後用投影引導補觀測再解一次）；
     depths：每幀特徵的 LoGeR 深度（沒有則 NaN；有給且 cfg['depth'] 開啟時，加上 LoGeR 距離因子，見 depth_factors）；
@@ -409,6 +423,14 @@ def run(K, poses, kpts, links, between, cfg, log=print, sizes=None, descs=None, 
     all_rel = observation_sigma(None if sizes is None else np.concatenate(
         [np.asarray(s, dtype=np.float64).ravel() for s in sizes]), cfg)
     weighted = all_rel is not None
+    acfg = cfg.get('aperture') or {}
+    all_info = None
+    if acfg.get('enabled') and aniso is not None:
+        if weighted:
+            raise ValueError('aperture 與 size_weight 不能同時開啟')
+        all_info = np.concatenate([np.asarray(q, dtype=np.float32).reshape(-1, 3) for q in aniso])
+        if len(all_info) != len(all_kpts):
+            raise ValueError('aniso 與 kpts 的特徵數不一致（%d / %d）' % (len(all_info), len(all_kpts)))
     # 第三欄：每個觀測的 sigma 倍數；第四欄：特徵的全域索引。兩欄跟著篩選一起走；幾何運算只用前兩欄
     uv = np.c_[uv, all_rel[node] if weighted else np.ones(len(uv)), node]
     X, err, z, parallax = triangulate(K, poses, obs_track, obs_frame, uv[:, :2], n_tracks)
@@ -452,6 +474,16 @@ def run(K, poses, kpts, links, between, cfg, log=print, sizes=None, descs=None, 
                 prepare_seconds=time.perf_counter() - t0, rounds=[])
     log('BA：%d 條軌跡、%d 個觀測（跨圈 %d 條），初始重投影誤差中位數 %.2f px' % (
         len(X), len(obs_track), info['tracks_across_laps'], np.median(e)))
+    if all_info is not None:
+        oi = all_info[uv[:, 3].astype(np.int64)]
+        tr_, dt_ = oi[:, 0] + oi[:, 2], np.sqrt((oi[:, 0] - oi[:, 2]) ** 2 + 4 * oi[:, 1] ** 2)
+        ratio = (tr_ - dt_) / np.maximum(tr_ + dt_, 1e-12)
+        info['aperture'] = dict(cfg=acfg, observations=int(len(oi)), ratio_lt_0p1=float(np.mean(ratio < 0.1)),
+                                ratio_lt_0p25=float(np.mean(ratio < 0.25)), ratio_median=float(np.median(ratio)),
+                                at_cap=float(np.mean(ratio <= 1.0 / acfg['max_ratio'] ** 2 * 1.0001)))
+        log('BA 孔徑模型：%d 個觀測，λ2/λ1 < 0.1 的 %.1f%%、< 0.25 的 %.1f%%、中位數 %.2f' % (
+            len(oi), 100 * info['aperture']['ratio_lt_0p1'], 100 * info['aperture']['ratio_lt_0p25'],
+            info['aperture']['ratio_median']))
 
     dcfg = cfg.get('depth') or {}
     use_depth = bool(dcfg.get('enabled')) and depths is not None
@@ -484,7 +516,9 @@ def run(K, poses, kpts, links, between, cfg, log=print, sizes=None, descs=None, 
         for r in range(n_solves):
             extras, n_depth = [], 0
             # 自校正：第 1 輪用給定的針孔內參；之後把內參與徑向畸變當變數（起點 = 上一輪的解）
-            calib = dict(value=state['cal'], sigmas=ccfg['sigmas']) if use_cal and r > 0 else None
+            # (after guided observations the calibration already solved is kept from the first solve on: resetting it to
+            #  the pinhole K moved every reprojection by several px and the pruning then dropped almost all observations)
+            calib = dict(value=state['cal'], sigmas=ccfg['sigmas']) if use_cal and (r > 0 or state.get('cal_solved')) else None
             if use_depth:   # 先用目前的 BA 解出每幀的 LoGeR 尺度 s_i，再固定 s_i 解 BA（同一目標函數的交替求解）
                 d_obs = all_depth[uv[:, 3].astype(np.int64)]
                 state['s'] = frame_log_scale(K, cur, X, obs_track, obs_frame, d_obs, dcfg, state['s'])
@@ -508,10 +542,12 @@ def run(K, poses, kpts, links, between, cfg, log=print, sizes=None, descs=None, 
                 def extra(graph, n_poses, extras=tuple(extras)):
                     for fn in extras:
                         fn(graph, n_poses)
+            oi = all_info[uv[:, 3].astype(np.int64)].astype(np.float64) if all_info is not None else None
             cur, X, round_info = solve(K, cur, obs_track, obs_frame, uv[:, :2], X, between, cfg, log,
-                                       uv[:, 2] if weighted else None, extra=extra, calib=calib)
+                                       uv[:, 2] if weighted else None, extra=extra, calib=calib, obs_info=oi)
             if 'calibration' in round_info:
                 state['cal'] = round_info['calibration']
+                state['cal_solved'] = True
                 c = state['cal']
                 log('BA 自校正：fx %.2f fy %.2f cx %.2f cy %.2f k1 %+.5f k2 %+.5f' % (c[0], c[1], c[3], c[4], c[5], c[6]))
             K_r, dist_r = calib_to_K(state['cal'])
@@ -525,8 +561,15 @@ def run(K, poses, kpts, links, between, cfg, log=print, sizes=None, descs=None, 
             info['rounds'].append(round_info)
             log('BA %s第 %d 輪：%d 次迭代 %.1f s，重投影誤差中位數 %.2f px、95%% %.2f px' % (
                 label, r + 1, round_info['iterations'], round_info['seconds'], np.median(e), np.percentile(e, 95)))
+            if oi is not None:
+                from . import aperture
+                R_r, t_r = _world_to_camera(cur, obs_frame)
+                p_r, _ = project(K_r, R_r, t_r, X[obs_track], dist_r)
+                ew = aperture.whitened_error(p_r - uv[:, :2], oi)
+                round_info['reprojection_whitened_px'] = dict(median=float(np.median(ew)), p95=float(np.percentile(ew, 95)))
             if r + 1 < n_solves:   # 丟掉殘差大或跑到相機後方的觀測，再解一次
-                good = (e <= cfg['prune_px'] * uv[:, 2]) & (z > 0.1)   # 門檻跟著該觀測的 sigma 倍數放大縮小
+                # 門檻跟著該觀測的 sigma 倍數放大縮小；孔徑模型時用加權誤差（沿線條方向的誤差打折）
+                good = ((ew if oi is not None else e) <= cfg['prune_px'] * uv[:, 2]) & (z > 0.1)
                 obs_track, obs_frame, uv, X = _compact(np.ones(len(X), dtype=bool), obs_track, obs_frame, uv, X,
                                                        good, cfg['min_track_length'])
         return cur, obs_track, obs_frame, uv, X
@@ -536,8 +579,9 @@ def run(K, poses, kpts, links, between, cfg, log=print, sizes=None, descs=None, 
     if gcfg.get('enabled') and descs is not None:
         # 用 BA 解出的位姿與 3D 點回頭補觀測（含其他圈經過同地點的幀），再解一次
         tg = time.perf_counter()
+        K_g, dist_g = calib_to_K(state['cal']) if use_cal else (K, None)   # project with the self-calibrated camera
         new_t, new_f, new_n, gstat = guided_observations(K, cur, X, obs_track, obs_frame, uv[:, 3].astype(np.int64),
-                                                         all_kpts, offsets, descs, gcfg)
+                                                         all_kpts, offsets, descs, gcfg, K_proj=K_g, radial=dist_g)
         if len(new_t):
             add = np.c_[all_kpts[new_n], all_rel[new_n] if weighted else np.ones(len(new_n)), new_n]
             obs_track, obs_frame, uv = np.r_[obs_track, new_t], np.r_[obs_frame, new_f], np.r_[uv, add]
@@ -609,7 +653,7 @@ def depth_factors(K, uv, obs_track, obs_frame, depth, s, dcfg):
     return add, int(len(m))
 
 
-def guided_observations(K, poses, X, obs_track, obs_frame, obs_node, all_kpts, offsets, descs, gcfg):
+def guided_observations(K, poses, X, obs_track, obs_frame, obs_node, all_kpts, offsets, descs, gcfg, K_proj=None, radial=None):
     """投影引導補觀測：把附近幀看到的 3D 點投影到每一幀，在投影位置附近找描述子相近的特徵。
 
     為什麼不用「再多配幾對影像＋Essential RANSAC」：對極幾何只檢查點到對極線的距離，沿線方向的錯配擋不掉
@@ -619,6 +663,7 @@ def guided_observations(K, poses, X, obs_track, obs_frame, obs_node, all_kpts, o
     附近的幀：相機相距 radius_m 以內、光軸夾角 ≤ max_angle_deg（同一圈前後幀與其他圈經過同地點的幀）。
     每個特徵最多屬於一條軌跡；已屬於其他軌跡的特徵不動；每條軌跡每幀最多一個觀測。
     descs：每幀描述子（NumPy 或 CuPy，列已正規化）。回傳 (新觀測的軌跡, 幀, 特徵全域索引, 統計)。
+    K_proj, radial：投影用的相機（自校正後的內參與徑向畸變 k1、k2；None = K、針孔）；K 只用來定影像邊界。
     """
     from scipy.spatial import cKDTree
     n_frames, n_tracks = len(poses), len(X)
@@ -659,7 +704,13 @@ def guided_observations(K, poses, X, obs_track, obs_frame, obs_node, all_kpts, o
         Xc = X[cand] @ Twc[i, :3, :3].T + Twc[i, :3, 3]
         ok = (Xc[:, 2] > 0.5) & (Xc[:, 2] < gcfg['max_depth_m'])
         cand, Xc = cand[ok], Xc[ok]
-        pr = np.c_[K[0, 0] * Xc[:, 0] / Xc[:, 2] + K[0, 2], K[1, 1] * Xc[:, 1] / Xc[:, 2] + K[1, 2]]
+        Kp = K if K_proj is None else K_proj
+        xn, yn = Xc[:, 0] / Xc[:, 2], Xc[:, 1] / Xc[:, 2]
+        if radial is not None:
+            r2 = xn * xn + yn * yn
+            gd = 1.0 + radial[0] * r2 + radial[1] * r2 * r2
+            xn, yn = xn * gd, yn * gd
+        pr = np.c_[Kp[0, 0] * xn + Kp[0, 1] * yn + Kp[0, 2], Kp[1, 1] * yn + Kp[1, 2]]
         ok = (pr[:, 0] >= 0) & (pr[:, 0] < w) & (pr[:, 1] >= 0) & (pr[:, 1] < h)
         cand, pr = cand[ok], pr[ok]
         if not len(cand):

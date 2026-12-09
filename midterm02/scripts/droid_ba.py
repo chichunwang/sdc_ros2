@@ -14,6 +14,9 @@ F1 把兩者接起來：BA 初值與相鄰幀邊（鬆，只固定尺度、撐�
 深度因子（bundle.depth 的設定，含逐幀 LoGeR 尺度 s_i）只加在這些軌跡上，其他軌跡完全照舊。靜止／剛起步的幀因此有自己的 SIFT 觀測，
 不必借 DROID 的邊（Track1 E18 對所有觀測加深度因子曾讓 IMU 殘差變差，所以這裡只加在原本會被丟掉的軌跡上）。
 
+E29_learned_*（droid_ba-11，gslam/params.py）：學習式特徵的延伸，每個只改 E28 的一件事——同向重訪影像對（revisit）、
+跳幀配對（skip3）、ALIKED、8192 個特徵點、用學習式描述子做投影引導補觀測（guided）。重訪候選與 guided 的半徑用「相鄰幀步長中位數」
+當單位（不依賴輸入位姿的尺度單位）。沒有用這些實驗時輸出與 droid_ba-9 相同。
 --opp-ground-sigma-scale（droid_ba-9，交叉驗證用）：--opp-sigma-scale 0.03 把俯仰、側傾、橫向、垂直一起綁緊，
 雙向交叉驗證（dev91）橫向、垂直好約 0.03，沿線卻變差。假說：彎道上橫向會牽動 GICP 量不到的沿線；俯仰、側傾、垂直
 由地面決定、與沿線無關。這個選項只乘俯仰、側傾、垂直（rx、rz、ty），橫向不變，用來檢驗這個假說。預設 1.0 時輸出與 droid_ba-8 相同。
@@ -59,6 +62,19 @@ def load_poses(fn):
     return [r[0] for r in rows], np.array([[float(x) for x in r[1:]] for r in rows]).reshape(-1, 4, 4)
 
 
+def revisit_candidates(T, rcfg):
+    """Same-direction revisits from the input poses (camera-to-world): frame pairs more than lap_gap_frames apart whose
+    camera centres are within radius_steps median frame steps and whose optical axes differ by <= max_angle_deg."""
+    from scipy.spatial import cKDTree
+    X, Z = T[:, :3, 3], T[:, :3, 2]
+    step = float(np.median(np.linalg.norm(np.diff(X, axis=0), axis=1)))
+    pairs = cKDTree(X).query_pairs(rcfg['radius_steps'] * step, output_type='ndarray')
+    pairs = np.sort(pairs, axis=1)
+    keep = (pairs[:, 1] - pairs[:, 0] > rcfg['lap_gap_frames']) & \
+        (np.einsum('ij,ij->i', Z[pairs[:, 0]], Z[pairs[:, 1]]) >= np.cos(np.radians(rcfg['max_angle_deg'])))
+    return sorted(map(tuple, pairs[keep].tolist())), step
+
+
 def main():
     import gtsam
     from gslam import bundle, params as params_mod
@@ -81,6 +97,8 @@ def main():
                     help='視差 < min_parallax_deg 的軌跡不丟：用 LoGeR 深度放初值並只對它們加深度因子（droid_ba-8）')
     ap.add_argument('--weak-odom', action='store_true',
                     help='BA 篩選後兩幀沒有任何共同軌跡的相鄰幀邊，改用 DROID 實際精度的標準差（GAP_ODOM_SIGMA）')
+    ap.add_argument('--cross-tracks', default=None,
+                    help='F5：opp_mast3r.py match 的 run；MASt3R 相向配對的跨趟短軌跡加進 BA 特徵軌跡（初值要先用 opposite_pgo.py --mast3r 對齊）')
     a = ap.parse_args()
     src = (ROOT / a.src) if not Path(a.src).is_absolute() else Path(a.src)
     bsrc = (ROOT / a.ba_input) if not Path(a.ba_input).is_absolute() else Path(a.ba_input)
@@ -101,6 +119,7 @@ def main():
     if len(kpts) != len(T):
         raise SystemExit('BA 輸入 %d 幀與位姿 %d 幀不一致' % (len(kpts), len(T)))
     learned = None
+    descs = None
     lcfg = cfg.get('learned') or {}
     if lcfg.get('enabled'):
         # 學習式特徵軌跡（gslam/learned_tracks.py）：在 BA 輸入的同一組影像對（相鄰幀＋非相鄰的閉環／跨圈對）上
@@ -109,9 +128,55 @@ def main():
         from gslam import learned_tracks
         extra = sorted({(int(x), int(y)) for x, y, _ in links if y - x > 1})
         img = lambda j: cv2.imread(str(data / 'images' / ('%s.jpg' % ts[j])), cv2.IMREAD_COLOR)
-        lk, ll, learned = learned_tracks.build(img, len(T), extra, K, lcfg, seed=p['seed'],
-                                               log=lambda m: print(m, flush=True))
+        rcfg = lcfg.get('revisit') or {}
+        rv = None
+        if rcfg.get('enabled'):
+            rv, rv_step = revisit_candidates(T, rcfg)
+            print('revisit candidates: %d pairs (radius %.1f steps × median step %.4f), %d frames' % (
+                len(rv), rcfg['radius_steps'], rv_step, len({k for q in rv for k in q})), flush=True)
+        guided_on = bool((cfg.get('guided') or {}).get('enabled'))
+        res = learned_tracks.build(img, len(T), extra, K, lcfg, seed=p['seed'], log=lambda m: print(m, flush=True),
+                                   revisit_pairs=rv, poses=T, keep_descriptors=guided_on)
+        lk, ll, learned = res[:3]
+        if guided_on:
+            # guided_observations needs one descriptor per merged feature: SIFT rows get zeros (similarity 0, never accepted)
+            ld = res[3]
+            dim = next(d.shape[1] for d in ld if d is not None)
+            descs = [np.vstack([np.zeros((len(ks), dim), np.float16), d if d is not None else np.zeros((0, dim), np.float16)])
+                     for ks, d in zip(kpts if lcfg['combine_sift'] else [np.zeros((0, 2))] * len(lk), ld)]
+            del res, ld
         kpts, links = learned_tracks.merge(kpts, links, lk, ll) if lcfg['combine_sift'] else (lk, ll)
+    cross = None
+    if a.cross_tracks:
+        # MASt3R 跨趟短軌跡（scripts/opp_mast3r.py）：每對的特徵點各自獨立附加在各幀後面，只會形成新軌跡、不和既有軌跡衝突
+        import pickle
+        import opp_mast3r as om
+        xsrc = (ROOT / a.cross_tracks) if not Path(a.cross_tracks).is_absolute() else Path(a.cross_tracks)
+        xfile = xsrc / 'debug' / 'opp_mast3r_tracks.pkl'
+        kpts, links, cross = om.cross_tracks(pickle.load(open(xfile, 'rb')), kpts, links)
+        cross.update(run=str(xsrc.relative_to(ROOT)), tracks_sha256=digest(xfile), version=om.VERSION)
+        print('cross tracks: %s' % json.dumps(cross), flush=True)
+    aniso, ap_info = None, None
+    acfg = cfg.get('aperture') or {}
+    if acfg.get('enabled'):
+        # 孔徑模型（gslam/aperture.py）：每個特徵（SIFT＋學習式＋跨趟，都是原始影像像素座標）在原始影像上的結構張量
+        import cv2
+        from concurrent.futures import ThreadPoolExecutor
+        from gslam import aperture
+        ta = time.time()
+
+        def one(j):
+            gray = cv2.imread(str(data / 'images' / ('%s.jpg' % ts[j])), cv2.IMREAD_GRAYSCALE)
+            return aperture.structure_info(gray, kpts[j], acfg['sigma_d'], acfg['sigma_w'], acfg['max_ratio'],
+                                           acfg['min_lambda'])
+        with ThreadPoolExecutor(8) as pool:
+            res_ap = list(pool.map(one, range(len(T))))
+        aniso = [q[0].astype(np.float32) for q in res_ap]
+        ratio_all = np.concatenate([q[1] for q in res_ap])
+        ap_info = dict(features=int(len(ratio_all)), ratio_lt_0p1=float(np.mean(ratio_all < 0.1)),
+                       ratio_median=float(np.median(ratio_all)), seconds=time.time() - ta)
+        del res_ap, ratio_all
+        print('aperture: %s' % json.dumps(ap_info), flush=True)
     esrc = src if a.edges_from is None else ((ROOT / a.edges_from) if not Path(a.edges_from).is_absolute() else Path(a.edges_from))
     E = dict(np.load(esrc / 'debug' / 'edges.npz'))
     remeasure = None
@@ -192,7 +257,11 @@ def main():
         between += [(int(i), int(j), Z, opp_noise) for (i, j), Z in zip(E['opp_ij'], E['opp_T'])]
     else:
         between += [(int(i), int(j), Z, robust(s)) for (i, j), Z, s in zip(E['opp_ij'], E['opp_T'], opp_sigma)]
-    out, binfo = bundle.run(K, list(T), kpts, links, between, cfg, depths=depths)
+    gcfg = cfg.get('guided') or {}
+    if gcfg.get('enabled') and 'radius_steps' in gcfg:   # guided radius / depth in median frame steps -> pose units
+        step = float(np.median(np.linalg.norm(np.diff(T[:, :3, 3], axis=0), axis=1)))
+        cfg = dict(cfg, guided=dict(gcfg, radius_m=gcfg['radius_steps'] * step, max_depth_m=gcfg['max_depth_steps'] * step))
+    out, binfo = bundle.run(K, list(T), kpts, links, between, cfg, depths=depths, descs=descs, aniso=aniso)
     t1 = time.time()
     with open(run / result_name, 'w', newline='') as f:
         w = csv.writer(f)
@@ -209,15 +278,17 @@ def main():
     info.update(status='success' if chk.returncode == 0 and binfo.get('status') == 'ok' else 'failed',
                 experiment=('F2_droid_sift_ba_remeasured' if a.remeasure_opposite else 'F1_droid_sift_ba') + ('_learned' if learned else '') + ('_weakodom' if a.weak_odom else ('_gapodom' if a.gap_odom else '')) + ('_lpdepth' if a.low_parallax_depth else '')
                 + ('_oppground%g' % a.opp_ground_sigma_scale if a.opp_ground_sigma_scale != 1.0 else '')
-                + ('_holdout' if a.holdout else ''),
-                version='droid_ba-9', frame_count=len(ts),
+                + ('_xtracks' if cross else '')
+                + ('_holdout' if a.holdout else '')
+                + (('_' + a.experiment[len('E29_learned_'):]) if a.experiment.startswith('E29_learned_') else ''),
+                version='droid_ba-14', frame_count=len(ts),
                 parameters=dict(source_run=str(src.relative_to(ROOT)), source_result_sha256=digest(src / result_name),
                                 ba_input_run=str(bsrc.relative_to(ROOT)),
                                 ba_input_sha256=digest(bsrc / 'debug' / 'bundle_input.npz'),
                                 edges_from=str(esrc.relative_to(ROOT)), remeasure_opposite=remeasure, opp_sigma_scale=a.opp_sigma_scale,
                                 opp_ground_sigma_scale=a.opp_ground_sigma_scale,
                                 gap_odom=dict(sigma=list(GAP_ODOM_SIGMA), frames=gaps, rule='weak' if a.weak_odom else 'gap') if gaps else None,
-                                low_parallax_depth=lp_info,
+                                low_parallax_depth=lp_info, cross_tracks=cross, aperture_features=ap_info,
                                 bundle_params_from=a.experiment, bundle=cfg, graph=g),
                 timings_seconds=dict(bundle=t1 - t0),
                 summary=dict(edges=dict(odometry=len(T) - 1, same_direction=int(len(E['same_ij'])), opposite=int(len(E['opp_ij']))),

@@ -1,0 +1,27 @@
+{
+ "scale_height_corr": 0.9577892596592824,
+ "start_end_gap_D6": 33.28551140696794,
+ "start_end_gap_D8": 4.07467701301685,
+ "opp_dz_median_abs_D8": 0.21236695850347026,
+ "opp_dz_max_abs_D8": 0.8203026813602223,
+ "opp_dz_median_abs_P1": 0.08663836362215845,
+ "opp_dz_max_abs_P1": 0.3142466781127448,
+ "distortion_r05_px": -4.417517750062499,
+ "height_frames": [
+  82,
+  3492
+ ],
+ "height_values": [
+  1.4836815160915235,
+  0.8193047913460574
+ ],
+ "opposite_pair": [
+  1185,
+  2895
+ ],
+ "crosslap_pair": [
+  730,
+  1814,
+  296
+ ]
+}

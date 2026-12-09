@@ -1,0 +1,365 @@
+{
+  "run_id": "track02_full_2611230042",
+  "kind": "full",
+  "track": "02",
+  "status": "success",
+  "created_at": "2026-11-23T00:42:46+08:00",
+  "commit": "ebb7949967bb1e0e04836342a847da3f69ed8adc",
+  "version": "droid_ba-11",
+  "parameters": {
+    "source_run": "outputs/run/track02_full_2611172340",
+    "source_result_sha256": "c1483867282460d18e78999d94f9224b0a522aef3374861948d9bc9e9f75d857",
+    "ba_input_run": "outputs/run/track02_full_2611172248",
+    "ba_input_sha256": "c0627c672a490337f86bf7d9a529de49f21922ef8e8f4f3932e2dadab9834e56",
+    "edges_from": "outputs/run/track02_full_2611172340",
+    "remeasure_opposite": null,
+    "opp_sigma_scale": 1.0,
+    "opp_ground_sigma_scale": 1.0,
+    "gap_odom": null,
+    "low_parallax_depth": null,
+    "bundle_params_from": "E29_learned_guided",
+    "bundle": {
+      "enabled": true,
+      "min_track_length": 3,
+      "skip_frames": 1,
+      "revisit_links": false,
+      "revisit_radius_m": 3.0,
+      "revisit_max_angle_deg": 37.0,
+      "link_ransac_px": 1.0,
+      "link_min_inliers": 30,
+      "resolve_conflicts": false,
+      "min_tracks": 500,
+      "min_parallax_deg": 1.0,
+      "triangulation_gate_px": 6.0,
+      "max_observations": 0,
+      "pixel_sigma": 1.0,
+      "huber_k": 1.345,
+      "prune_px": 4.0,
+      "size_weight": {
+        "enabled": false,
+        "size_ref": 6.0,
+        "power": 0.4,
+        "lo": 0.6,
+        "hi": 2.5
+      },
+      "depth": {
+        "enabled": false,
+        "sigma_log_depth": 0.1,
+        "sigma_log_scale_step": 0.02,
+        "huber_k": 1.345,
+        "solves": 3
+      },
+      "imu": {
+        "enabled": false,
+        "half_window": 5,
+        "offset_s": -0.02,
+        "sigma_m": null,
+        "min_sigma_m": 0.01,
+        "huber_k": 1.345,
+        "solves": 3,
+        "holdout_block_frames": 0
+      },
+      "calibration": {
+        "enabled": true,
+        "solves": 3,
+        "sigmas": [
+          1e-06,
+          1e-06,
+          1e-06,
+          5.0,
+          5.0,
+          0.5,
+          0.5,
+          1e-06,
+          1e-06
+        ]
+      },
+      "learned": {
+        "enabled": true,
+        "extractor": "superpoint",
+        "max_keypoints": 4096,
+        "skip_frames": 1,
+        "combine_sift": true,
+        "ransac_px": 1.0,
+        "min_inliers": 30
+      },
+      "cloud_overlap": {
+        "enabled": false,
+        "radius_m": 3.0,
+        "max_angle_deg": 30.0,
+        "window_keyframes": 6,
+        "min_fitness": 0.6,
+        "max_rmse_m": 0.25,
+        "max_correction_m": 2.0,
+        "scale_prior_weight": 0.5,
+        "rot_sigma_deg": 0.5,
+        "trans_sigma_m": 0.15,
+        "huber_k": null
+      },
+      "guided": {
+        "enabled": true,
+        "radius_steps": 10.0,
+        "max_angle_deg": 30.0,
+        "search_px": 2.0,
+        "min_similarity": 0.8,
+        "similarity_margin": 0.05,
+        "max_depth_steps": 80.0,
+        "lap_gap_frames": 200,
+        "radius_m": 3.3879545526050254,
+        "max_depth_m": 27.103636420840203
+      },
+      "rounds": 2,
+      "max_iterations": 40,
+      "relative_error_tol": 1e-05,
+      "prior_sigma": 0.0001,
+      "odom_rot_sigma_rad": 0.01,
+      "odom_trans_sigma_m": 0.05,
+      "use_loop_edges": true,
+      "lap_gap_frames": 200,
+      "save_input": true
+    },
+    "graph": {
+      "prior_sigma": 0.0001,
+      "odom_rot_sigma_rad": 0.01,
+      "odom_trans_sigma_m": 0.03,
+      "odom_scale_sigma": 0.1,
+      "loop_rot_sigma_rad": 0.02,
+      "loop_trans_sigma_m": 0.15,
+      "huber_k": 1.345
+    }
+  },
+  "seed": null,
+  "input_sha256": null,
+  "frame_count": 4206,
+  "timings_seconds": {
+    "bundle": 2903.8298296928406
+  },
+  "error": null,
+  "public_score": 0.154,
+  "private_score": 0.419,
+  "private_score_source": "Kaggle Private leaderboard（使用者 2026-11-26 回報）",
+  "private_reported_at": "2026-11-26",
+  "kaggle_final_selected": false,
+  "score_source": null,
+  "experiment": "F1_droid_sift_ba_learned_guided",
+  "summary": {
+    "edges": {
+      "odometry": 4205,
+      "same_direction": 177,
+      "opposite": 158
+    },
+    "bundle": {
+      "tracks_raw": 1645763,
+      "observations_raw": 9186514,
+      "image_pairs": 8755,
+      "size_weighted": false,
+      "tracks": 920146,
+      "observations": 5898710,
+      "tracks_across_laps": 130988,
+      "frames_with_observations": 4206,
+      "reprojection_px_initial": {
+        "median": 0.881634104170477,
+        "rms": 1.6667203116181057
+      },
+      "prepare_seconds": 13.590713892015629,
+      "rounds": [
+        {
+          "initial_error": 5187229.39964202,
+          "final_error": 3051470.4070141655,
+          "iterations": 21,
+          "seconds": 694.675458651036,
+          "build_seconds": 10.234810494002886,
+          "ordering_seconds": 8.490956967929378,
+          "extract_seconds": 1.0761645359452814,
+          "stage": "",
+          "tracks": 920146,
+          "observations": 5898710,
+          "reprojection_px": {
+            "median": 0.6593712430650347,
+            "rms": 1.2230554036532515,
+            "p95": 2.19637526329415
+          }
+        },
+        {
+          "initial_error": 2637006.1163331177,
+          "final_error": 2537887.13798938,
+          "iterations": 11,
+          "seconds": 779.3731789860176,
+          "calibration": [
+            1040.18077999974,
+            1038.5550599999676,
+            -2.1399691993736606e-11,
+            721.7512811515362,
+            455.62888704904265,
+            -0.05276960209256631,
+            0.08178776874014472,
+            5.549772235573275e-07,
+            1.9289702771999074e-07
+          ],
+          "build_seconds": 14.572516457992606,
+          "ordering_seconds": 21.742349799955264,
+          "extract_seconds": 1.7395585079211742,
+          "stage": "",
+          "tracks": 913899,
+          "observations": 5829171,
+          "reprojection_px": {
+            "median": 0.636763397307511,
+            "rms": 0.9901285783778296,
+            "p95": 1.9941055124664206
+          }
+        },
+        {
+          "initial_error": 2506578.240646989,
+          "final_error": 2502890.3873865,
+          "iterations": 5,
+          "seconds": 345.61416476301383,
+          "calibration": [
+            1040.1807799994847,
+            1038.5550599999356,
+            -4.1284610352510434e-11,
+            721.7610255126461,
+            455.555985684501,
+            -0.053515428923299996,
+            0.08312415950264386,
+            1.1091457793831215e-06,
+            3.802212284170524e-07
+          ],
+          "build_seconds": 23.518317564972676,
+          "ordering_seconds": 36.086152950068936,
+          "extract_seconds": 1.656606122967787,
+          "stage": "",
+          "tracks": 913696,
+          "observations": 5822638,
+          "reprojection_px": {
+            "median": 0.6355018073190519,
+            "rms": 0.9796061588471061,
+            "p95": 1.9764566624185713
+          }
+        },
+        {
+          "initial_error": 3212165.0096102636,
+          "final_error": 3000407.636916415,
+          "iterations": 5,
+          "seconds": 298.50912786100525,
+          "calibration": [
+            1040.1807799991586,
+            1038.5550599998865,
+            -6.87424662866261e-11,
+            721.7153855751782,
+            455.3522975318092,
+            -0.05456318601032362,
+            0.08511398940628624,
+            1.7388792941739205e-06,
+            6.197418922484932e-07
+          ],
+          "build_seconds": 26.798424275009893,
+          "ordering_seconds": 45.93848986597732,
+          "extract_seconds": 0.9995938510401174,
+          "stage": "（補觀測後）",
+          "tracks": 913696,
+          "observations": 6707739,
+          "reprojection_px": {
+            "median": 0.6741917319082416,
+            "rms": 0.9939014784779615,
+            "p95": 1.9292043613249352
+          }
+        },
+        {
+          "initial_error": 2987570.405423926,
+          "final_error": 2986353.6277471078,
+          "iterations": 3,
+          "seconds": 139.49799959093798,
+          "calibration": [
+            1040.1807799988328,
+            1038.5550599998373,
+            -9.626787780245673e-11,
+            721.7140870439595,
+            455.3448882473502,
+            -0.05464690772952986,
+            0.0852623752407831,
+            2.3663726584531944e-06,
+            8.576805650721651e-07
+          ],
+          "build_seconds": 16.466267026029527,
+          "ordering_seconds": 28.354236721992493,
+          "extract_seconds": 1.0079897409304976,
+          "stage": "（補觀測後）",
+          "tracks": 913657,
+          "observations": 6705002,
+          "reprojection_px": {
+            "median": 0.673706339329345,
+            "rms": 0.9903876472450235,
+            "p95": 1.9241321191863923
+          }
+        },
+        {
+          "initial_error": 2984951.6007175604,
+          "final_error": 2984771.895734473,
+          "iterations": 2,
+          "seconds": 94.00172022590414,
+          "calibration": [
+            1040.1807799985065,
+            1038.5550599997882,
+            -1.2392163089247822e-10,
+            721.7161607493024,
+            455.34476678280487,
+            -0.05465586311902278,
+            0.08527833958952746,
+            2.993109424178519e-06,
+            1.0959562829554241e-06
+          ],
+          "build_seconds": 16.429709288990125,
+          "ordering_seconds": 28.538867064984515,
+          "extract_seconds": 0.9966262010857463,
+          "stage": "（補觀測後）",
+          "tracks": 913654,
+          "observations": 6704705,
+          "reprojection_px": {
+            "median": 0.6736424241609015,
+            "rms": 0.9900138475847358,
+            "p95": 1.9236187723359763
+          }
+        }
+      ],
+      "guided": {
+        "candidates": 25255609,
+        "taken_by_other_track": 1051062,
+        "accepted": 885101,
+        "cross_lap": 115047,
+        "seconds": 95.94382546003908,
+        "observations_after": 6707739,
+        "tracks_across_laps_after": 184590
+      },
+      "calibration": {
+        "fx": 1040.1807799985065,
+        "fy": 1038.5550599997882,
+        "s": -1.2392163089247822e-10,
+        "cx": 721.7161607493024,
+        "cy": 455.34476678280487,
+        "k1": -0.05465586311902278,
+        "k2": 0.08527833958952746,
+        "p1": 2.993109424178519e-06,
+        "p2": 1.0959562829554241e-06
+      },
+      "status": "ok",
+      "seconds": 2755.7518821940757
+    },
+    "learned": {
+      "extractor": "superpoint",
+      "max_keypoints": 4096,
+      "pairs": 4383,
+      "failed_pairs": 0,
+      "matches_raw": 10453380,
+      "matches_kept": 7188652,
+      "extract_seconds": 57.82857265602797,
+      "match_seconds": 87.47060271305963
+    }
+  },
+  "submission": {
+    "check_returncode": 0,
+    "check_output": "OK：格式合法，4206 筆 timestamp 與 sample 一致\n"
+  },
+  "note": "E29 guided (fixed: calibration kept after guided, projection uses BA self-calibration incl. radial). Rounds 1-3 reproduce learned (0.64 px). Guided added 885101 observations (115047 cross-lap); cross-lap tracks 130988 -> 184590. Final reprojection median 0.67 px, k1 -0.0547 (learned -0.0535). Delta vs learned 0.152 (2611190611): median 0.049 m, p90 0.107 m at 2.1 km. Not scored. Public 0.154 (learned 0.152): no measurable gain; not adopted over learned.",
+  "reported_by": "user",
+  "reported_at": "2026-11-23T23:37:59+08:00"
+}

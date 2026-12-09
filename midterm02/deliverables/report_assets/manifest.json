@@ -1,0 +1,19 @@
+{
+ "dia_pipeline.png": "outputs/cache/report_figs/dia_pipeline.png",
+ "dia_gslam.png": "outputs/cache/report_figs/dia_gslam.png",
+ "fig_distortion.png": "outputs/cache/report_figs/fig_distortion.png",
+ "fig_loger_height.png": "outputs/cache/report_figs/fig_loger_height.png",
+ "fig_loop.png": "outputs/cache/report_figs/fig_loop.png",
+ "fig_opposite.png": "outputs/cache/report_figs/fig_opposite.png",
+ "dia_opposite.png": "outputs/cache/report_figs/dia_opposite.png",
+ "fig_ghosting.png": "outputs/cache/report_figs/fig_ghosting.png",
+ "fig_ba.png": "outputs/cache/report_figs/fig_ba.png",
+ "fig_final_traj.png": "outputs/cache/report_figs/fig_final_traj.png",
+ "fig_final_changes.png": "outputs/cache/report_figs/fig_final_changes.png",
+ "fig_score_evolution.png": "outputs/cache/report_figs/fig_score_evolution.png",
+ "fig_step_changes.png": "outputs/cache/report_figs/fig_step_changes.png",
+ "fig_not_adopted.png": "outputs/cache/report_figs/fig_not_adopted.png",
+ "fig_imu_gyro.png": "outputs/cache/report_figs/fig_imu_gyro.png",
+ "fig_private.png": "outputs/cache/report_figs/fig_private.png",
+ "fig_gs_track2_best_median_worst.png": "gaussian_splatting/outputs/run/track02_full_2611280631/analysis/04_best_median_worst.png"
+}

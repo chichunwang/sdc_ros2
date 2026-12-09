@@ -15,10 +15,14 @@ import cv2
 import numpy as np
 
 
-def build(load_image, n_frames, extra_pairs, K, cfg, seed=0, log=print):
-    """回傳 (kpts: list[(N_i,2)], links: list[(a, b, (M,2))], info)。
+def build(load_image, n_frames, extra_pairs, K, cfg, seed=0, log=print, revisit_pairs=None, poses=None,
+          keep_descriptors=False):
+    """回傳 (kpts: list[(N_i,2)], links: list[(a, b, (M,2))], info)；keep_descriptors 時多回傳每幀描述子（float16）。
 
     load_image(local) → BGR 影像；extra_pairs：[(a, b)] 非相鄰的影像對（a < b，本地幀索引）。
+    revisit_pairs：[(a, b)] 依目前位姿找出的同向重訪影像對（droid_ba 的 revisit_candidates）。這些對多一道檢查：
+    Essential 矩陣解出的相對旋轉要和 poses（相機到世界）的相對旋轉相差 ≤ cfg['revisit']['max_rot_deg']，
+    擋掉外觀相似但其實不是同一地點的配對（重複結構）。
     """
     import torch
     from lightglue import ALIKED, LightGlue, SuperPoint
@@ -47,6 +51,12 @@ def build(load_image, n_frames, extra_pairs, K, cfg, seed=0, log=print):
 
     pairs = {(i - d, i) for i in range(n_frames) for d in range(1, cfg['skip_frames'] + 1) if i - d >= 0}
     pairs |= {(int(a), int(b)) for a, b in extra_pairs if a < b}
+    rv = set()
+    if revisit_pairs:
+        rv = {(int(a), int(b)) for a, b in revisit_pairs if a < b} - pairs   # only the pairs that are new get the extra check
+        pairs |= rv
+    max_rot = (cfg.get('revisit') or {}).get('max_rot_deg', 3.0)
+    rv_stat = dict(pairs=len(rv), kept=0, rotation_rejected=0, rotation_error_deg=[])
     links, failed, n_raw = [], 0, 0
     t1 = time.perf_counter()
     for a, b in sorted(pairs):
@@ -61,19 +71,44 @@ def build(load_image, n_frames, extra_pairs, K, cfg, seed=0, log=print):
             failed += 1
             continue
         cv2.setRNGSeed(int(seed))
-        _, mask = cv2.findEssentialMat(kpts[a][m[:, 0]], kpts[b][m[:, 1]], K, method=cv2.RANSAC, prob=0.999,
+        E_, mask = cv2.findEssentialMat(kpts[a][m[:, 0]], kpts[b][m[:, 1]], K, method=cv2.RANSAC, prob=0.999,
                                        threshold=cfg['ransac_px'])
         if mask is None or mask.sum() < cfg['min_inliers']:
             failed += 1
             continue
-        links.append((a, b, m[mask.ravel().astype(bool)]))
+        keep = mask.ravel().astype(bool)
+        if (a, b) in rv:
+            # x_b = R x_a + t (OpenCV); from the poses (camera-to-world): R_est = R_b^T R_a
+            _, R, _, _ = cv2.recoverPose(E_[:3], kpts[a][m[keep, 0]], kpts[b][m[keep, 1]], K)
+            R_est = poses[b][:3, :3].T @ poses[a][:3, :3]
+            err = float(np.degrees(np.arccos(np.clip((np.trace(R.T @ R_est) - 1) / 2, -1, 1))))
+            rv_stat['rotation_error_deg'].append(err)
+            if err > max_rot:
+                rv_stat['rotation_rejected'] += 1
+                failed += 1
+                continue
+            rv_stat['kept'] += 1
+        links.append((a, b, m[keep]))
+    descs = None
+    if keep_descriptors:   # rows L2-normalised (SuperPoint / ALIKED output); float16 to halve the memory
+        descs = [None if f is None else f['descriptors'][0].half().cpu().numpy() for f in feats]
     del feats
     torch.cuda.empty_cache()
     info = dict(extractor=kind, max_keypoints=cfg['max_keypoints'], pairs=len(pairs), failed_pairs=failed,
                 matches_raw=int(n_raw), matches_kept=int(sum(len(m) for _, _, m in links)),
                 extract_seconds=t_extract, match_seconds=time.perf_counter() - t1)
+    if rv:
+        e = np.array(rv_stat.pop('rotation_error_deg') or [np.nan])
+        rv_stat.update(rotation_error_deg_median=float(np.nanmedian(e)), rotation_error_deg_p90=float(np.nanpercentile(e, 90)),
+                       max_rot_deg=max_rot)
+        info['revisit'] = rv_stat
+        log('BA：同向重訪影像對 %d 對，保留 %d 對；旋轉不一致剔除 %d 對（Essential 與位姿相對旋轉差中位數 %.2f°、p90 %.2f°）' % (
+            rv_stat['pairs'], rv_stat['kept'], rv_stat['rotation_rejected'], rv_stat['rotation_error_deg_median'],
+            rv_stat['rotation_error_deg_p90']))
     log('BA：學習式特徵 %s，%d 幀抽取 %.0f s；%d 對影像、%d 個匹配（失敗 %d 對）%.0f s' % (
         kind, n_frames, t_extract, len(pairs), info['matches_kept'], failed, info['match_seconds']))
+    if keep_descriptors:
+        return kpts, links, info, descs
     return kpts, links, info
 
 

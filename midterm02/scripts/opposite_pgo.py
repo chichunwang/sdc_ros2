@@ -232,6 +232,8 @@ def main():
                     help='--holdout 時哪一半當約束：0＝偶數塊（預設）、1＝奇數塊（雙向交叉驗證的另一半）')
     ap.add_argument('--along', action='store_true', help='P2：沿線分量也約束（對稱子圖量測，見檔頭說明）')
     ap.add_argument('--along-road', action='store_true', help='P3：沿線改用路面鳥瞰圖量測（scripts/road_along.py，見檔頭說明）')
+    ap.add_argument('--mast3r', default=None,
+                    help='P4：opp_mast3r.py match 的 run；在 P1 的解上量 MASt3R 相向配對的兩趟相對位姿，加成邊後從同一組 D8 初值重解')
     a = ap.parse_args()
     src = (ROOT / a.src) if not Path(a.src).is_absolute() else Path(a.src)
     sinfo = json.loads((src / 'test_info.json').read_text())
@@ -308,6 +310,41 @@ def main():
         T2, pg = dl.pose_graph(T, same + opp + road, **P1_SIGMAS, max_nfev=300)
         Ctx.T = T2
         t3 = time.time()
+    mast3r, t_m = None, 0.0
+    if a.mast3r:
+        # ---- P4：在目前的解（P1 或 P3）上量 MASt3R 相向配對（scripts/opp_mast3r.py），加上 a→b 的相對位姿邊，從同一組 D8 初值重解。
+        # --holdout 時與反向邊留出同一段路：每個 MASt3R 配對歸到 frame_a 最近的 P1 配對所在的塊
+        import pickle
+        import opp_mast3r as om
+        msrc = (ROOT / a.mast3r) if not Path(a.mast3r).is_absolute() else Path(a.mast3r)
+        tfile = msrc / 'debug' / 'opp_mast3r_tracks.pkl'
+        tracks = pickle.load(open(tfile, 'rb'))
+        mrows, sc = om.measure(T2, tracks, np.array(tracks['meta']['K']))
+        medges = om.edges(T2, mrows, sc)
+        fa_p1 = np.array([r['frame_a'] for r in rows])
+        keep = []
+        for e in medges:
+            k = int(np.argmin(np.abs(fa_p1 - e[0])))
+            if not a.holdout or (k // a.holdout_block) % 2 == a.holdout_fold:
+                keep.append(e)
+        used = {(e[0], e[1]) for e in keep}
+        for r in mrows:
+            r['used'] = int((r['a'], r['b']) in used)
+        om.write_measure(run / 'debug' / 'opp_mast3r_measure.csv', mrows)
+        save_edges(opp + road + keep, True)
+        acc = [r for r in mrows if r['accepted']]
+        mast3r = dict(run=str(msrc.relative_to(ROOT)), tracks_sha256=digest(tfile), version=om.VERSION, pairs=len(mrows),
+                      accepted=len(acc), used=len(keep), conf=om.CONF, inflate=om.INFLATE, sigma_floor=om.SIGMA_FLOOR.tolist(),
+                      min_points=om.MIN_POINTS, max_med_px=om.MAX_MED_PX, route_scale=float(sc),
+                      along_abs_median_before=float(np.median([abs(r['along']) for r in acc])) if acc else None,
+                      along_rms_before=float(np.sqrt(np.mean([r['along'] ** 2 for r in acc]))) if acc else None)
+        print('P4 MASt3R: pairs %d accepted %d used %d, |along| median %.3f m, rms %.3f m (before)' % (
+            len(mrows), len(acc), len(keep), mast3r['along_abs_median_before'] or 0, mast3r['along_rms_before'] or 0), flush=True)
+        t_m = time.time() - t3
+        pg_p1 = pg_p1 or pg
+        T2, pg = dl.pose_graph(T, same + opp + road + keep, **P1_SIGMAS, max_nfev=300)
+        Ctx.T = T2
+        t3 = time.time()
     with open(run / result_name, 'w', newline='') as f:
         w = csv.writer(f)
         w.writerow(['timestamp'] + ['m%d%d' % (i, j) for i in range(4) for j in range(4)])
@@ -322,11 +359,12 @@ def main():
                           str(data / 'sample_submission.csv')], capture_output=True, text=True)
     acc = [r for r in rows if r['accepted']]
     exp_name = ('P2_opposite_revisit_along' if a.along else 'P1_opposite_revisit') + ('_road_along' if a.along_road else '') \
+        + ('_mast3r' if a.mast3r else '') \
         + (('_holdout' + ('_fold1' if a.holdout_fold else '')) if a.holdout else '')
     road_acc = [r for r in rows if r.get('road_accepted')]
     info.update(
         status='success' if chk.returncode == 0 else 'failed', experiment=exp_name,
-        version='opposite_pgo-4', frame_count=len(ts),
+        version='opposite_pgo-5', frame_count=len(ts),
         parameters=dict(source_run=str(src.relative_to(ROOT)), source_result_sha256=digest(src / result_name),
                         step=STEP, min_gap=MIN_GAP, max_dist=MAX_DIST, min_cos=MIN_COS, approach=APPROACH, stride=STRIDE,
                         radius=RADIUS, max_depth=MAX_DEPTH, max_above=MAX_ABOVE, min_inlier_frac=MIN_INLIER_FRAC,
@@ -336,9 +374,10 @@ def main():
                                    max_along=MAX_ALONG, min_points=ALONG_MIN_POINTS),
                         along_road=dict(enabled=a.along_road, res=ra.RES, half_size=[ra.AL, ra.LAT], template_half=[ra.TAL, ra.TLAT],
                                         z_range=[ra.ZMIN, ra.ZMAX], v_max=ra.VMAX, hp_sigma=ra.HP_SIGMA, min_peak=ra.MIN_PEAK,
-                                        max_second_ratio=ra.MAX_SECOND_RATIO, max_correction=ra.MAX_CORRECTION, sigma=ra.SIGMA)),
+                                        max_second_ratio=ra.MAX_SECOND_RATIO, max_correction=ra.MAX_CORRECTION, sigma=ra.SIGMA),
+                        mast3r=mast3r),
         timings_seconds=dict(same_direction_pnp=t1 - t0, opposite_registration=t2 - t1, pose_graph=t3 - t2 - t_road,
-                             road_along=t_road),
+                             road_along=t_road, mast3r_measure=t_m),
         summary=dict(same_direction_loops=len(same), opposite_pairs=len(rows), opposite_accepted=len(acc), opposite_used=len(opp),
                      opposite_vertical_abs_median=float(np.median([abs(r['vertical']) for r in acc])) if acc else None,
                      opposite_lateral_abs_median=float(np.median([abs(r['lateral']) for r in acc])) if acc else None,

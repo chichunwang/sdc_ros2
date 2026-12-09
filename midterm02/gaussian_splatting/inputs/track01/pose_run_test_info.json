@@ -1,0 +1,83 @@
+{
+  "run_id": "track01_full_2611161954",
+  "kind": "full",
+  "track": "01",
+  "status": "success",
+  "created_at": "2026-11-16T19:54:27+08:00",
+  "commit": "9f775d71a90e33a83fdb504701603d67e1518c9c",
+  "version": "droid-2dfd39f",
+  "parameters": {
+    "experiment": "D2_droid_selfcalib",
+    "image_scale": 0.5,
+    "image_size": [
+      720,
+      464
+    ],
+    "intrinsics": [
+      520.0903930664062,
+      519.2775268554688,
+      359.9537048339844,
+      227.57424926757812
+    ],
+    "calibration": {
+      "fx": 1040.1807799998849,
+      "fy": 1038.5550599999922,
+      "s": -2.6537016175473755e-11,
+      "cx": 719.9074229945234,
+      "cy": 455.14849412926407,
+      "k1": -0.05565505998457489,
+      "k2": 0.08692240195803524,
+      "p1": 2.7781226048159166e-07,
+      "p2": 1.2339226248381677e-07
+    },
+    "calib_from": "outputs/run/track01_full_2611161931",
+    "droid": {
+      "buffer": 1024,
+      "beta": 0.3,
+      "filter_thresh": 2.4,
+      "warmup": 8,
+      "keyframe_thresh": 4.0,
+      "frontend_thresh": 16.0,
+      "frontend_window": 25,
+      "frontend_radius": 2,
+      "frontend_nms": 1,
+      "backend_thresh": 22.0,
+      "backend_radius": 2,
+      "backend_nms": 3,
+      "upsample": false,
+      "stereo": false,
+      "disable_vis": true,
+      "asynchronous": false,
+      "frontend_device": "cuda",
+      "backend_device": "cuda"
+    },
+    "droid_commit": "2dfd39f",
+    "weights": "outputs/cache/droid/droid.pth",
+    "weights_sha256": "46476ef64cde45a97504910d6f3de2eef7b398ec1c6e4e668815c29076024526"
+  },
+  "seed": 0,
+  "input_sha256": null,
+  "frame_count": 1314,
+  "timings_seconds": {
+    "tracking": 81.02608871459961,
+    "global_ba_and_fill": 38.94499611854553
+  },
+  "error": null,
+  "public_score": 0.068,
+  "private_score": 0.063,
+  "private_score_source": "Kaggle Private leaderboard（使用者 2026-11-26 回報）",
+  "private_reported_at": "2026-11-26",
+  "kaggle_final_selected": true,
+  "score_source": "Kaggle Public leaderboard（使用者回報，截圖）",
+  "experiment": "D2_droid_selfcalib",
+  "command": "scripts/run_droid.py --experiment D2_droid_selfcalib --calib-from outputs/run/track01_full_2611161931",
+  "summary": {
+    "keyframes": 189
+  },
+  "submission": {
+    "check_returncode": 0,
+    "check_output": "OK：格式合法，1314 筆 timestamp 與 sample 一致\n"
+  },
+  "reported_by": "user",
+  "reported_at": "2026-11-17"
+}
