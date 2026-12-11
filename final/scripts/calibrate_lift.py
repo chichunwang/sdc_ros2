@@ -30,8 +30,47 @@ def project(calib, p):
     return uv[0, 0], pc[2]
 
 
-def collect(det_tag, depth_tag):
+def capture_time_targets(ds):
+    """GT centres moved to the image capture time (calibration only; --capture-time).
+
+    The image of frame k is captured at camera_timestamp_ns, `lag` = frame ts - camera ts earlier than the GT (frame
+    time, released pose). Same causal pose model as the pipeline's timing meas='camfr': released poses are the ego at
+    the frame time, moved to the capture time with the last twist. Object world velocity: central difference of the GT
+    track (Dev GT, fitting only). Returns {frame id: {gt id: xyz in the ego frame at the capture time}}."""
+    from mot.egopose import PoseExtrapolator
+    frames = list(iter_frames(ds, 'development'))
+    gt = {r['Id']: json.loads(r['Target']) for r in csv.DictReader(open(ds / 'development/development_solution.csv'))}
+    tracks = {}
+    for fr in frames:
+        for o in gt[fr.id]['targets'] + gt[fr.id]['ignore']:
+            Xw = fr.T_ref_ego[:3, :3] @ np.array(o['xyz'], float) + fr.T_ref_ego[:3, 3]
+            tracks.setdefault(str(o['id']), []).append((fr.timestamp_ns * 1e-9, fr.id, Xw))
+    vel = {}
+    for gid, obs in tracks.items():
+        for i, (t, fid, X) in enumerate(obs):
+            a, b = obs[max(i - 1, 0)], obs[min(i + 1, len(obs) - 1)]
+            vel[(gid, fid)] = (b[2] - a[2]) / (b[0] - a[0]) if b[0] - a[0] > 1e-3 else np.zeros(3)
+    ext, last_T, out = PoseExtrapolator(), None, {}
+    for fr in frames:
+        if last_T is None or not np.array_equal(fr.T_ref_ego, last_T):
+            ext.push(fr.timestamp_ns * 1e-9, fr.T_ref_ego)
+            last_T = fr.T_ref_ego
+        Tc = ext.at(fr.camera_timestamp_ns * 1e-9)
+        lag = (fr.timestamp_ns - fr.camera_timestamp_ns) * 1e-9
+        Ti = np.linalg.inv(Tc)
+        d = {}
+        for o in gt[fr.id]['targets'] + gt[fr.id]['ignore']:
+            gid = str(o['id'])
+            Xw = fr.T_ref_ego[:3, :3] @ np.array(o['xyz'], float) + fr.T_ref_ego[:3, 3]
+            Xc = Xw - vel[(gid, fr.id)] * lag
+            d[gid] = Ti[:3, :3] @ Xc + Ti[:3, 3]
+        out[fr.id] = d
+    return out
+
+
+def collect(det_tag, depth_tag, capture_time=False):
     ds = DATASETS['02']
+    cap = capture_time_targets(ds) if capture_time else None
     _, dets = load_cache(ROOT / 'outputs/cache/det' / det_tag / 'M02.json')
     dz = np.load(ROOT / 'outputs/cache/depth' / depth_tag / 'M02.npz') if depth_tag else None
     dmap = dict(zip(dz['ids'], dz['depth'])) if dz is not None else {}
@@ -47,7 +86,8 @@ def collect(det_tag, depth_tag):
         cost = np.full((len(G), len(objs)), 1e3)
         proj = []
         for i, (o, _) in enumerate(G):
-            uv, zc = project(c, np.array(o['xyz']))
+            xyz = cap[fr.id][str(o['id'])] if cap is not None else np.array(o['xyz'])
+            uv, zc = project(c, xyz)
             proj.append((uv, zc))
             for j, (cls, s, box, _, _r) in enumerate(objs):
                 if cls != o['cls']:
@@ -104,8 +144,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--det', default='yolo11x_1440')
     ap.add_argument('--depth', default='dav2L_518')
+    ap.add_argument('--capture-time', action='store_true',
+                    help='fit against the GT centres moved to the image capture time (pipeline timing meas=camfr)')
     a = ap.parse_args()
-    rows, c = collect(a.det, a.depth)
+    rows, c = collect(a.det, a.depth, a.capture_time)
     import pandas as pd
     df = pd.DataFrame(rows)
     df['kfrac'] = (df.v - df.y1) / (df.y2 - df.y1)
@@ -154,7 +196,9 @@ def main():
         out[cls] = geom
         print('%s: pairs %d, inliers %d (%.0f%%)' % (cls, len(inl), inl.sum(), 100 * inl.mean()))
         print('  ', geom)
-    df.to_csv(ROOT / 'outputs/cache/explore' / ('calib_pairs_%s_%s.csv' % (a.det, a.depth)), index=False)
+    (ROOT / 'outputs/cache/explore').mkdir(parents=True, exist_ok=True)
+    df.to_csv(ROOT / 'outputs/cache/explore' / ('calib_pairs_%s_%s%s.csv' % (a.det, a.depth, '_cap' if a.capture_time else '')),
+              index=False)
 
 
 if __name__ == '__main__':

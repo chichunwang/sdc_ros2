@@ -11,7 +11,7 @@ import numpy as np
 
 from .dataset import iter_frames
 from .egopose import PoseExtrapolator
-from .lift import LiftParams, NetSelfCal, lift_frame
+from .lift import CueBias, LiftParams, NetSelfCal, lift_frame
 from .tracker import OnlineTracker, TrackerConfig
 
 
@@ -25,6 +25,8 @@ class MeasNoise:
 @dataclass
 class Timing:
     meas: str = 'released'        # pose / time of the image: 'released' (pose as given, frame ts) | 'cam' (extrapolated to camera ts)
+                                  # | 'camobj' (camera ts for the object state, released pose)
+                                  # | 'camfr' (camera ts; released pose = ego at frame ts, moved to the camera ts)
     out: str = 'released'         # output ego frame / time: 'released' | 'frame' (extrapolated to frame ts) | 'cam'
 
 
@@ -38,6 +40,10 @@ class PipelineConfig:
     seg_tag: str = ''             # per-frame semantic cache (outputs/cache/seg/<tag>), '' = off; gives the road share
                                   # under each detection's ground contact
     lift: LiftParams = field(default_factory=LiftParams)
+    flow_geom: dict = None          # depth=<tag>: geometry whose s_net / b_net convert the fused depth into the raw units
+                                    # of the flow cache's depth (cache_flow.py uses dav2L_518); None = the lift in use
+    lift_static: LiftParams = None  # Track01: lift parameters used instead of `lift` while the ego is static (speed from
+                                    # the last two distinct released poses < 1 m/s); None = always `lift`
     noise: MeasNoise = field(default_factory=MeasNoise)
     tracker: TrackerConfig = field(default_factory=lambda: TrackerConfig(assoc='iou', activity='kf', rider_mode='suffice', rider_min_ratio=0.8,
                                                                          max_out_range=55.0))
@@ -49,6 +55,8 @@ def variant(name):
     cfg = PipelineConfig()
     if name in ('', 'default'):
         return cfg
+    static_geom = None
+    net_tag, geom_set = None, 'frame'
     for part in name.split('+'):
         if part == 'kfgate':         # activity test: KF velocity chi2 (default)
             cfg.tracker.activity = 'kf'
@@ -58,6 +66,14 @@ def variant(name):
             cfg.tracker.assoc = 'maha'
         elif part.startswith('lane='):
             cfg.tracker.lane_mode = part[5:]
+        elif part.startswith('geom='):   # depth-cue constants: frame (default) | cap (capture time, use with meas_t=camfr)
+            from .lift import GEOM_SETS
+            cfg.lift.geom = GEOM_SETS[part[5:]]()
+            geom_set = part[5:]
+        elif part.startswith('depth='):  # other network-depth cache with its own net-cue constants (lift.NET_SETS), e.g. moge2
+            net_tag = part[6:]
+        elif part.startswith('geom_static='):   # depth-cue constants used only while the ego is static, e.g. cappos
+            static_geom = part[12:]               # applied after all parts, so later lift.* parts reach it too
         elif part.startswith('det='):
             cfg.det_tag = part[4:]
         elif part.startswith('truck='):
@@ -92,6 +108,18 @@ def variant(name):
             setattr(cfg.tracker, k, type(cur)(v))
         else:
             raise ValueError('unknown variant part %r' % part)
+    if net_tag is not None:
+        from .lift import net_geom
+        cfg.depth_tag = net_tag
+        cfg.flow_geom = cfg.lift.geom   # the flow cache's z_raw is raw DAv2 depth: keep converting with its constants
+        cfg.lift.geom = net_geom(cfg.lift.geom, net_tag, 'cap' if geom_set in ('cap', 'cappos') else 'frame')
+    if static_geom is not None:
+        from dataclasses import replace
+        from .lift import GEOM_SETS, net_geom
+        geom = GEOM_SETS[static_geom]()
+        if net_tag is not None:     # the static-ego sets are capture-time position constants -> capture-time net fit
+            geom = net_geom(geom, net_tag, 'cap' if static_geom in ('cap', 'cappos') else 'frame')
+        cfg.lift_static = replace(cfg.lift, geom=geom)
     return cfg
 
 
@@ -160,13 +188,38 @@ def run_sequence(dataset, role, seq, cfg, dets, depth, depth_pro=None, seg=None)
         if fr.is_start:
             tracker = OnlineTracker(cfg.tracker)     # fresh state per sequence
             ext = PoseExtrapolator()
+            extf, last_T = PoseExtrapolator(), None   # 'camfr': released poses taken as valid at the frame time
+            last_lag_ns = 0                             # 'lagstatic': capture lag of the latest distinct image
             selfcal = NetSelfCal(cfg.lift) if cfg.lift.net_selfcal else None
+            cuebias = CueBias(cfg.lift) if cfg.lift.cue_bias_n > 0 else None   # per-sequence state
         ext.push(fr.pose_ts_ns * 1e-9, fr.T_ref_ego)
+        if cfg.timing.meas == 'camfr' and (last_T is None or not np.array_equal(fr.T_ref_ego, last_T)):
+            extf.push(fr.timestamp_ns * 1e-9, fr.T_ref_ego)       # a repeated (zero-order-hold) pose is not a new sample
+            last_T = fr.T_ref_ego
         if cfg.timing.meas == 'cam':
             t_meas, T_meas = fr.camera_timestamp_ns, ext.at(fr.camera_timestamp_ns * 1e-9)
+        elif cfg.timing.meas == 'camfr':
+            # image captured at camera_timestamp_ns; the released pose of each frame is taken as the ego pose at the frame
+            # time, so the measurement pose is that pose moved (causally, last twist) to the capture time; the object
+            # state is filtered at the capture time and extrapolated to the frame time at output (dt_out)
+            t_meas, T_meas = fr.camera_timestamp_ns, extf.at(fr.camera_timestamp_ns * 1e-9)
+        elif cfg.timing.meas == 'camobj':
+            # the image was captured at camera_timestamp_ns (M02 / S01 / S02: on average 52 ms before the frame time,
+            # -80..+80 ms): the object state is filtered at the capture time and extrapolated with its own velocity to
+            # the frame time at output (dt_out); the ego pose stays the released one
+            t_meas, T_meas = fr.camera_timestamp_ns, fr.T_ref_ego
         else:
             t_meas, T_meas = fr.timestamp_ns, fr.T_ref_ego
-        if cfg.timing.out == 'frame':
+        if not fr.duplicate:
+            last_lag_ns = fr.timestamp_ns - fr.camera_timestamp_ns
+        v_ego = float(np.linalg.norm(ext.xi[1])) if ext.xi is not None else 0.0   # ego speed, last two distinct poses
+        if cfg.timing.out == 'lagstatic':
+            # static camera (ego speed from the last two distinct released poses < 1 m/s): the filter treats each image
+            # as taken at its frame time, but it was captured last_lag_ns earlier (M02 / S01 / S02: median 52 ms,
+            # -80..+80; a repeated image keeps the lag of its capture). The reported position is extrapolated with the
+            # object's velocity by that lag. Pose and filter are unchanged, so the activity decisions are identical.
+            t_out, T_out = fr.timestamp_ns + (last_lag_ns if v_ego < 1.0 else 0), fr.T_ref_ego
+        elif cfg.timing.out == 'frame':
             t_out, T_out = fr.timestamp_ns, ext.at(fr.timestamp_ns * 1e-9)
         elif cfg.timing.out == 'cam':
             t_out, T_out = fr.camera_timestamp_ns, ext.at(fr.camera_timestamp_ns * 1e-9)
@@ -174,14 +227,17 @@ def run_sequence(dataset, role, seq, cfg, dets, depth, depth_pro=None, seg=None)
             t_out, T_out = fr.timestamp_ns, fr.T_ref_ego
         R, t = fr.calib.T_cam_ego[:3, :3], fr.calib.T_cam_ego[:3, 3]
         cam_c = -R.T @ t
-        meas = lift_frame(dets[fr.id], fr.calib, depth.get(fr.id) if depth is not None else None, cfg.lift, selfcal,
-                          depth_pro.get(fr.id) if depth_pro is not None else None)
+        # static-ego lift only with a known ego speed (frame 0 of a moving sequence has no twist yet)
+        lp = cfg.lift_static if cfg.lift_static is not None and ext.xi is not None and v_ego < 1.0 else cfg.lift
+        fg = cfg.flow_geom if cfg.flow_geom is not None else lp.geom
+        meas = lift_frame(dets[fr.id], fr.calib, depth.get(fr.id) if depth is not None else None, lp, selfcal,
+                          depth_pro.get(fr.id) if depth_pro is not None else None, cuebias=cuebias)
         t1 = time.perf_counter()
         lab = seg.get(fr.id) if seg is not None else None
         fe = flow.get(fr.id) if flow is not None else None
         tdets = [(m.cls, m.xyz, m.score, meas_cov(m.xyz, cam_c, m.rel_sig, cfg.noise), m.box, m.rider,
                   road_share(lab, m.box, fr.calib.width),
-                  flow_feature(fe, m.box, (m.zc - cfg.lift.geom[m.cls].b_net) / cfg.lift.geom[m.cls].s_net)) for m in meas]
+                  flow_feature(fe, m.box, (m.zc - fg[m.cls].b_net) / fg[m.cls].s_net)) for m in meas]
         cam = (fr.calib.T_cam_ego, fr.calib.K, fr.calib.D)
         out = tracker.step(t_meas, T_meas, tdets, duplicate=fr.duplicate, cam=cam, out_pose=T_out, out_ts_ns=t_out)
         t2 = time.perf_counter()

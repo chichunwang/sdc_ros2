@@ -188,6 +188,9 @@ Dev（M02）全程以 9–12 m/s 行駛，沒有任何靜止片段，所以下�
 | Depth Pro | Hugging Face `apple/DepthPro-hf`，revision `de816c8ce7168afcb231f96d501d72b869d0beda`，`model.safetensors` SHA256 `9c6811e3165485b9a94a204329860cb333a79877e757eb795a179a4ea34bbcf7`；transformers 4.52.4（獨立安裝在 `outputs/cache/pylib/tf452`，不影響主環境）；深度依「已知 fx ÷ 預測 fx」重新縮放 | model card 標籤為 `apple-amlr`，內文寫 Apple-ASCL（兩者不一致）；頁面沒寫允許範圍，報告前要讀授權全文確認課程用途是否適用 |
 | Mask2Former Swin-L Cityscapes 語意分割 | Hugging Face `facebook/mask2former-swin-large-cityscapes-semantic`，revision `062c2c0cf95dd6080a50b56ffc1fe2ad2d63513e`，`model.safetensors` SHA256 `60cfeba7f6e0294d8af9b89418b47225694201a783d0aca7b9d41e69f59180fd`；transformers 4.46.3，bf16，原解析度逐幀推論（`scripts/cache_seg.py`，每段約 0.1 秒／幀），只用來判斷每個偵測的接地點是不是「車道」 | model card 標籤為 `other`，內文沒有寫授權全文；Mask2Former 原始程式碼為 MIT，權重授權報告前要再確認（2026-12-10 使用者同意下載） |
 | RAFT-large 光流（Track02 光流確認，T2-5 起） | torchvision 0.22.1 `raft_large`，權重 `Raft_Large_Weights.C_T_SKHT_V2`（download.pytorch.org，`raft_large_C_T_SKHT_V2-ff5fadd5.pth`，SHA256 `ff5fadd56d26b40647388883af1547351ea17868b765c05b27231e72dd16a322`），20 次迭代、原解析度；`scripts/cache_flow.py` | torchvision 程式碼 BSD-3；權重隨 torchvision 發布 |
+| MoGe-2 ViT-L（`depth=moge2`，2026-12-11 起） | Hugging Face `microsoft/moge-2-vitl`，revision `5d29d9b5bfe84bf9bb6426e0222894818865d5a8`，`model.pt` SHA256 `3eefd4abb2102f38f12b2d1992e5ff15e4923e5431c67dd494afe157e0111cd5`；原始碼 github.com/microsoft/MoGe commit `085eb036a49278290eb3d00e8d0d7b53b0fce8dc`（放在 `outputs/cache/src/moge_repo`，用 PYTHONPATH 載入，不安裝）；依賴 utils3d-moge commit `62f09d58509485564e24d5d9f6aac9ee9ebc0c37`（MIT），以 `pip install --no-deps --target outputs/cache/pylib/depthnew` 安裝，不影響主環境；水平視角由已知 fx 給定，`apply_mask=False`、fp16；`scripts/cache_depth_new.py`，約 0.2 秒／幀 | 程式 MIT（DINOv2 部分 Apache-2.0）；權重 CC BY-NC-SA 4.0（課程非商業用途） |
+| Depth Anything 3 Metric-Large（只做比較，未採用） | Hugging Face `depth-anything/DA3METRIC-LARGE`，revision `4010e39f3634a45bc60553321fb49fb760bd594e`，`model.safetensors` SHA256 `bbea5b0b3ee389849cffa7ddae89de064a90abd2b055fc5aa99aac68db324776`；原始碼 github.com/ByteDance-Seed/Depth-Anything-3 commit `3d835ec1a5802d64a8b8b15f817a1ab54809bfe4`（`outputs/cache/src/da3_repo`）；依賴 omegaconf 2.3.0、antlr4-python3-runtime 4.9.3、einops 0.8.1、imageio 2.37.0、addict 2.4.0（`outputs/cache/pylib/depthnew`）；匯出與多視角對齊模組以空模組代替（單張推論不會呼叫）；公尺 = 焦距 × 輸出 ÷ 300 | 程式與權重 Apache-2.0 |
+| MoGe-3 ViT-L（只做比較，未採用） | Hugging Face `microsoft/moge-3-vitl`，revision `cad1078e31a8f138e2d36af43f456832294eb814`，`model.pt` SHA256 `9b41b7b9f65ad80aab7ad686f5e9cc0d1fd33f1964022618dfbcd52fc1fb7925`；同一份 MoGe 原始碼（`moge.model.v3`，3 次稀疏 3D 細修）；FlexGEMM commit `b2fadb29d41846c7981ade6801ffc689fae119cf`（MIT，純 Triton 版，不編 CUDA，裝在 `outputs/cache/pylib/depthnew`）；FlexGEMM 需要 Triton 3.4，裝在 `outputs/cache/pylib/triton34`，只在快取程序的 PYTHONPATH 最前面，主環境仍是 Triton 3.3.1；約 0.5 秒／幀 | 程式 MIT；權重 CC BY-NC-SA 4.0 |
 | 其他 | torch 2.7.1＋cu128、opencv 4.10、scipy 1.13.1 | — |
 
 所有元件都是確定性的：偵測與深度對每張影像只算一次並快取，tracker 沒有隨機性，所以不需要 seed。
@@ -305,8 +308,39 @@ Test 上很多輸出軌跡「啟動時 KF 速度 10–26 m/s，但整段的穩�
 | 換深度網路：`facebook/dpt-dinov2-large-kitti`、`Intel/zoedepth-kitti`（`t2_015`、`t2_016`） | Dev 偵測的穩健相對誤差：DAv2 汽車 15–25 m 2.1%、25–35 m 3.5%、35–45 m 4.4%；DPT-KITTI 2.7%／2.3%／14.4%；ZoeDepth 全面較差 | 和 DAv2 的誤差相關 0.8–0.9，平均也沒有穩定變好。深度網路的中位數誤差已經很小，深度神諭的 +6 分來自遮擋、遠距、框不完整等長尾，不是網路本身 |
 | 光流 `suffice`（光流 ≥ 2 m/s 直接放行） | 55.74 | 加了 TP 64 行，但也把 3 台停車（每台 21–37 行）判成在動；光流的「在動」方向有誤報，只用它來「否決」較安全 |
 | 遠距離線索誤差表線性外插（`lift.sig_extrap=1`） | 50.66 | 遠處量測的視線方向共變異數變得很大，KF 狀態失控（輸出跑到自車後方），IoU 關聯也跟著壞掉 |
+| 深度線索留一一致性檢定（`lift.consensus_k=3／2.5／4`，2026-12-11 新機器，接在 T2-3＋騎士放行上） | 56.67／55.75／56.38（基準 57.18） | 各距離的量測誤差中位數與離散幾乎不變，只隨機改變幾台車的放行決策。三個線索互相「明顯不一致」的情況很少，長尾誤差不是單一線索失效造成的 |
+| 光流改用融合深度算靜止視差（`flow_zfused=1`，接在 T2-6 上） | 57.64（T2-6 是 57.70） | Test 上 M04 #13（遠處被壓縮深度的路邊停車）只晚 4 幀輸出，反而多放出 M03 #7（52 行）。融合深度在遠處本身也被壓縮，換成它無法消除偏差 |
+| 光流 hold（光流說靜止、且沒看過它動時暫停輸出；`rider_lane` 放行的不受影響，接在 T2-6 上） | 57.70（不變） | Test 只擋掉 31 行（M01 #7 路邊停車等）。主要的路邊停車在遠處就被光流記成「動過」（ρ 偏差），hold 不會作用 |
+
+
+| 拍攝時刻對齊（`meas_t=camfr`，Track01 session 加入；接在 T2-6 上） | 57.69（T2-6 是 57.70），ID 切換 4 → 0 | 影像拍攝時刻比幀時刻早 −80～+80 ms（M02／M03／M04 平均約 40 ms，M01 約 0），自車 10 m/s 時靜止物體逐幀抖動 ±0.8 m。對齊後 Dev 持平，但 Test 上會隨機翻轉幾台邊界車輛的放行（M01 新增兩台停車）。保留為選項 |
+| 拍攝時刻重新校正的深度常數（`calibrate_lift.py --capture-time`，`geom=cap`，接 camfr） | 55.70 | 校正本身合理（汽車中心偏移 1.8 → 2.1 m，多個線索誤差表變小，代表拍攝時刻下線索更一致）。但 Dev 失去 C_364（靠假速度碰巧輸出的排隊車，38 行）；Test 上 M01 一台騎士在第一次輸出時被定成汽車（150 行全錯），右側路邊兩台停車被新放行。誤差表改變融合權重隨距離的變化，產生新的假徑向速度。不採用 |
+| 3D 離群量測拒絕（`reject_d2=16.27`，χ²(3) 99.9%，連續 3 次才重新初始化；接在 T2-6 上） | 57.98；門檻 11.34／25 是 57.66／57.90，`reject_n` 2／5 是 57.82／57.99 | 起因：Test M04 #13 在 86 m 被一個 16×34 px、深度 49 m 的框拉走，一幀跳 37 m，KF 學到 11 m/s 假速度並鎖定。拒絕後 M04 #13 消失，M03 #21（真的在車流中的白車）接成完整軌跡；但 M04 #28 一台路口車被新放行。Dev 增益在雜訊範圍。**候選 T2-7**，等 Kaggle 第一批結果再決定 |
+| 範圍外學到的速度不採信（`gate_vel_sig=8`，= `sig_v0`；接在 T2-6 上） | 57.70 → 56.79；改成進入範圍時速度歸零重新初始化（`gate_vel_zero=1`）是 56.59 | 觀察（`scripts/t2/act_events.py`）：在 60–130 m 外就開始追蹤的汽車，幾乎都在第一次進入 45 m 啟動範圍的那一幀就啟動，用的是遠處被壓縮的深度學到的速度。進入範圍時放大或重設速度不確定度後，Test 上 5 台路邊停車（M01 #12、#13，M04 #13、#27，M03 #31，共約 155 行）確實不再輸出；但 45 m 內的深度偏差又讓另外 4 台路邊停車被放行（M01 #9、M03 #10／#24、#27），Dev 也失去 C_364 那台靠假速度才輸出的排隊車（37 行 TP）。代表 45 m 內的深度偏差本身就足以造成誤放行，問題不只在遠處。不採用，保留為預設關閉的選項 |
+| 類別已定的 track 也不能配另一類的框（`same_class=1`；接在 T2-6 上，候選 T2-8） | 57.87（FP 111 → 93，TP −2） | 觀察（`scripts/t2/xclass_rows.py`）：T2-6 有 Dev 33 行、Test 260 行輸出是用「另一類」的偵測框更新的，看圖全是關聯錯誤而不是類別閃爍：機車軌跡被旁邊一排停車拉走（Test M01 #5、M03 #17、M01 #9），汽車軌跡被停放機車拉走（Test M04 #24、Dev #15）；Dev 上這 33 行全都不是 TRACK。Test 疑似停車行數 308 → 208；副作用是 2–3 台原本被機車軌跡吃掉的路邊停車，現在有自己的汽車 track 而被放行 |
+| 速度重新初始化接在 T2-8 上（`gate_vel_sig=8+gate_vel_zero=1`，候選 T2-9） | 57.22 | 修掉跨類別關聯後，這個選項在 Test 只新增 20 行、移除 205 行（三台看圖確認的路邊停車 105 行＋幾台真車在 43–45 m 晚幾幀輸出）。Dev 的損失仍是 C_364 類排隊車。交給 Kaggle 判斷 |
+| 換深度網路 MoGe-2 ViT-L／Depth Anything 3 Metric-Large（Track1 session 建的 M02 快取與 Dev 線性校正，`outputs/cache/t1_033_depth_variant.py` 的 `depth=<tag>`；接在 T2-8 上，只跑 Dev） | MoGe-2 **59.58**（T2-8 是 57.87）；DA3 59.00；MoGe-2＋`lift.consensus_k=2` 59.12；DAv2＋consensus 57.54 | 增益來自定位：兩組輸出的行集合只差約 45 行，沿視線誤差 MAD 汽車 10–20 m 0.36 → 0.26 m、機車 10–20 m 0.36 → 0.27 m，汽車 0–10 m 偏差 −0.27 → −0.09 m；AssA 0.716 → 0.743。一致性檢定在 Track02 會扣分。包裝程式的光流換算用錯常數（光流快取是 DAv2 原始深度），以上數字只算暫定。**正式放進 `mot/` 後（`depth=moge2`）：T2-8＋MoGe-2 = 59.97（候選 T2-10），再加速度重新初始化 = 59.41（候選 T2-11）**。**Kaggle：T2-10 52.418（比 T2-8 −15.69），否定**；分析見 [05](05_KAGGLE_LOG.md) 第四批結果 |
+| 逐序列線上估計線索偏差並降低偏掉線索的權重（`lift.cue_bias_n=30`，Track1 session 加入；接在 T2-10 上） | 汽車＋機車 59.96；只機車 59.97（T2-10 是 59.97） | Track02 各序列的線索殘差（信心 ≥ 0.5、8–35 m、汽車與有騎士的機車）都不大：最大是 M01 機車地面線索 +8.3%、M01 汽車車高線索 −5.4%、M04 機車地面 +3.8%，Dev M02 都在 ±2% 內。Test 輸出位置中位數移動 ≈ 0，只有 M01 機車 p10／p90 ±0.5 m。效果太小，不單獨上傳，保留為選項 |
+
+**重要觀察（2026-12-11）**：活動判斷一旦成立就鎖住，加上遠處深度的系統偏差，讓「邊界上的車」對微小擾動非常敏感。換 GPU 的浮點差異、時間戳對齊、誤差表微調，都會讓幾台車的放行時機翻轉，甚至改變它第一次輸出時被定下的類別（汽車↔機車）。所以 Dev 上 ±0.3 的差距大多是這種翻轉，不能當作方法好壞的證據；判斷要看 Test 上被改變的軌跡是不是看圖確認合理。
+
+### T2-6：車道上、背面朝向的騎士直接放行（`rider_release=0.8`，2026-12-11 新機器）
+
+- **觀察**（`scripts/t2/dev_errors.py`、`fn_trace.py`）：Dev 上 449 筆 FN 有 438 筆發生在「第一次輸出之前」，開始輸出後幾乎不會跟丟。所以 FN 幾乎全是啟動判斷的問題。其中 S_465 是一台在車流中停著的機車（世界座標 42 幀只移動 0.2 m），從 22 m 起每幀都偵測到騎士、分數 0.66–0.89，但因為不動，速度檢定永遠不通過。
+- **舊方法為什麼在 Test 扣分**：v0.5「騎士比例 ≥ 0.8 就放行」Dev +1.05，但 Kaggle 是 −1.57，因為人行道上、路邊店門前坐著人的停放機車也被放出來。
+- **假說**：在車流中等待（紅燈、排隊）的機車有三個特徵：有人騎、在車道上、和車道同方向。自車沿路行駛時，看到的是它的背面或正面（騎士＋機車合併框寬高比約 0.45）。路邊機車格的機車通常垂直路緣停放，看到的是側面（約 1.1）。這和 Track01 的 xwait 用同一個物理門檻：取兩者中間值 0.8，沒有在 Dev 上調。
+- **做法**（`mot/tracker.py` `rider_release`、`rider_release_aspect`）：機車的騎士比例 ≥ 0.8、接地點車道比例 ≥ 0.5（沿用 `scooter_road_min`），而且最近 10 個框的寬高比中位數 < 0.8，就直接判定為在動（`act_by='rider_lane'`），不等速度檢定，光流也不能否決。
+- **Dev**：
+  - 接在 T2-3 上：55.53 → **57.18**（機車 50.42 → 53.72，TP +39、FP +18）。不加朝向條件（只有騎士＋車道）是 56.25，FP +48：朝向條件擋掉了 30 筆誤報，多了 5 筆 TP。
+  - 接在 T2-5 上（**T2-6**）：56.04 → **57.70**（機車 50.91 → 54.24）。
+- **Test（看圖，`scripts/t2/track_montage.py`）**：T2-6 比 T2-5 多 305 行、沒有刪除。
+  - 新增的主要是 M04 #10、#7：路口停止線前等紅燈的騎士，世界座標幾乎不動（0.4–0.5 m/s）。
+  - 其他是車道中行駛的騎士提早 3–10 幀放行（M03 #25、M04 #22、M01 #14 等）。
+  - 沒加朝向條件時放出來的路邊側面騎士（M01 7-Eleven 前那台、Dev #10／#20）都沒有出現。只有 M04 #19（店門前側面的騎士，12 行）較可疑。
+- full：`track02_full_2612111830_0002`。
 
 ### 還沒解決（下一步）
 
 - M01 路邊整排停車的「鉤狀」軌跡（`t2_006_trace.py` M01 #13）：65 m 外地面線索讀到 80–190 m（路面坡度，框底只在地平線下 < 1°），車高線索才是對的；進入 55 m 後融合深度在 8 幀內從 60 m 掉到 34 m，KF 學到假速度。需要的是「遠處地面線索不可靠」的物理誤差模型，而不是放大整個量測共變異數。
 - Dev 最大的 FN 仍是對向車道整排停著的排隊車（約 230 行），Test 上「走廊」規則已被否定（−4.5）。
+- **遠處深度壓縮造成的假速度**（`scripts/t2/trace_track.py`，T2-6 的 M04 #13）：一台右側路邊停車從 83 m 外開始追蹤，自車以 10 m/s 接近的 3 秒內，估計距離一直停在 45–50 m（三個線索在遠處都被壓縮），KF 學到 5–7 m/s 的假速度，進入 45 m 就被判定在動。光流此時讀到 ρ ≈ −0.15（「跟著自車前進」），也是同一個深度偏差造成的，所以光流確認沒有擋下來。T2-6 在 Test 仍有約 80 行這類路邊停車（M03 #16、#21，M04 #13，M01 #7）。

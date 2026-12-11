@@ -92,6 +92,64 @@ if __name__ == '__main__':
     unittest.main()
 
 
+class GateVelocityTest(unittest.TestCase):
+    """gate_vel_sig: velocity learned outside the activation range is not trusted (Track02 far-range depth)."""
+
+    @staticmethod
+    def compressed_parked_car(t):
+        # parked car at world (85, -5); beyond 45 m its measured range is compressed (45 + 0.3 (r - 45)), as the
+        # far-range depth cues are on Track02 -> while the ego approaches it seems to move with the ego
+        p = np.array([85.0, -5.0, -1.0])
+        c = np.array([10.0 * t, 0.0, 0.0])
+        d = p - c
+        r = float(np.hypot(d[0], d[1]))
+        rm = r if r <= 45.0 else 45.0 + 0.3 * (r - 45.0)
+        return [('Car', c + d * (rm / r))]
+
+    def test_default_is_off(self):
+        self.assertEqual(TrackerConfig().gate_vel_sig, 0.0)
+        self.assertEqual(TrackerConfig().gate_vel_zero, 0)
+
+    def test_far_range_velocity_activates_parked_car_without_option(self):
+        cfg = TrackerConfig(act_max_range_car=45.0)
+        outs = run(OnlineTracker(cfg), self.compressed_parked_car, 70, ego_speed=10.0)
+        self.assertGreater(sum(len(o) for o in outs), 5)
+
+    def test_velocity_reinit_at_gate_entry_keeps_parked_car_silent(self):
+        cfg = TrackerConfig(act_max_range_car=45.0, gate_vel_sig=8.0, gate_vel_zero=1)
+        outs = run(OnlineTracker(cfg), self.compressed_parked_car, 70, ego_speed=10.0)
+        self.assertEqual(sum(len(o) for o in outs), 0)
+
+    def test_moving_car_still_activates_after_gate_entry(self):
+        cfg = TrackerConfig(act_max_range_car=45.0, gate_vel_sig=8.0, gate_vel_zero=1)
+        # oncoming car (-8 m/s) born at 90 m enters the 45 m range at frame 25: it must still be output, at the cost
+        # of re-learning its velocity inside the range (~0.8 s: 7 of the 15 in-range frames)
+        outs = run(OnlineTracker(cfg), lambda t: [('Car', np.array([90.0 - 8.0 * t, 3.5, -1.0]))], 40, ego_speed=10.0)
+        self.assertGreaterEqual(sum(len(o) for o in outs), 5)
+        self.assertTrue(all(len(o) == 1 for o in outs[36:]))
+
+
+class SameClassTest(unittest.TestCase):
+    """same_class: a confirmed track may not be updated by a detection of the other class."""
+
+    @staticmethod
+    def car_then_scooter_at_car(cfg):
+        trk = OnlineTracker(cfg)
+        run(trk, lambda t: [('Car', np.array([20.0 + 12.0 * t, 3.5, -1.0]))], 20)
+        t = 20 * DT
+        T = ego(t)
+        p = np.array([20.0 + 12.0 * t, 3.5, -1.0])
+        trk.step(int(t * 1e9), T, [('Scooter', transform(inv_T(T), p)[0], 0.9)])
+        return [tr for tr in trk.tracks if tr.cls == 'Car'][0]
+
+    def test_default_allows_cross_class_update(self):
+        self.assertFalse(TrackerConfig().same_class)
+        self.assertEqual(self.car_then_scooter_at_car(TrackerConfig()).tsu, 0)
+
+    def test_same_class_blocks_cross_class_update(self):
+        self.assertEqual(self.car_then_scooter_at_car(TrackerConfig(same_class=True)).tsu, 1)
+
+
 class UnmatchedAssignmentTest(unittest.TestCase):
     def test_occluded_track_is_left_unmatched_instead_of_swapping(self):
         """Frame 278 of S02 in miniature: track A (front car) overlaps the big box strongly, track B (occluded rear

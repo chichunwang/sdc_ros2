@@ -59,6 +59,62 @@ def _default_geom():
     }
 
 
+def _capture_geom():
+    """Same model fitted on Dev M02 against the GT centres moved to the image capture time
+    (scripts/calibrate_lift.py --capture-time, new machine caches, 2026-12-11). Use with timing meas='camfr', where the
+    measurement is placed with the ego pose at the capture time and the object state is filtered at that time: the
+    frame-time constants above absorbed the M02 mean capture lag (~40 ms at ~11 m/s, ~0.4 m), which camfr removes."""
+    return {
+        CAR: ClassGeom(
+            kappa=0.42, h_ground=1.77, off=2.1, H=1.609, s_net=0.6533, b_net=0.71,
+            sig_ground=((8.1, 14.9, 25.9, 34.8, 43.0), (0.037, 0.042, 0.05, 0.113, 0.211)),
+            sig_height=((8.1, 14.9, 25.9, 34.8, 43.0), (0.486, 0.051, 0.05, 0.086, 0.179)),
+            sig_net=((8.1, 14.9, 25.9, 34.8, 43.0), (0.098, 0.02, 0.043, 0.158, 0.357))),
+        SCOOTER: ClassGeom(
+            kappa=0.447, h_ground=1.83, off=1.2, H=1.633, s_net=0.6089, b_net=-0.087,
+            sig_ground=((7.6, 15.0, 26.2, 33.6, 45.9), (0.032, 0.051, 0.032, 0.074, 0.151)),
+            sig_height=((7.6, 15.0, 26.2, 33.6, 45.9), (0.179, 0.046, 0.031, 0.024, 0.12)),
+            sig_net=((7.6, 15.0, 26.2, 33.6, 45.9), (0.049, 0.032, 0.071, 0.061, 0.063))),
+    }
+
+
+def _capture_pos_geom():
+    """Static camera (Track01): the capture-time POSITION constants (kappa, h_ground, off, H, s_net, b_net) with the
+    frame-time cue error tables. The frame-time fit absorbed the Dev mean of v_rel * lag along the ray (GT relative
+    velocity x capture lag, Dev M02: Car -0.14 m, Scooter -0.31 m, outputs/cache/t1_024_dev_lag_radial.py), i.e. it
+    places objects nearer by that much; without ego motion that part is a pure bias. The error tables stay the
+    frame-time ones: their capture-time refit changes the fusion weights (fit noise on 198 frames) and with it the
+    activity decisions, which is a second, unrelated change (doc 07, section 4.4)."""
+    fr, cp = _default_geom(), _capture_geom()
+    pos = ('kappa', 'h_ground', 'off', 'H', 's_net', 'b_net')
+    return {c: ClassGeom(**{**asdict(fr[c]), **{k: getattr(cp[c], k) for k in pos}}) for c in fr}
+
+
+GEOM_SETS = {'frame': _default_geom, 'cap': _capture_geom, 'cappos': _capture_pos_geom}
+
+# Network-cue constants of other depth caches (variant part depth=<tag>). Only s_net, b_net and sig_net depend on the
+# depth model; the ground / height constants stay those of the geometry set. Fitted with scripts/calibrate_lift.py
+# --depth <tag> ('frame') and --depth <tag> --capture-time ('cap', used by the capture-time / static-ego sets) on Dev M02,
+# new machine, 2026-12-11.
+#   moge2: MoGe-2 ViT-L (microsoft/moge-2-vitl, metric point map, horizontal FoV from the calibrated fx), cached by
+#          scripts/cache_depth_new.py; see doc 07 section 7 for source commit, weights revision / SHA256 and licences.
+NET_SETS = {
+    'moge2': {
+        'frame': {
+            CAR: dict(s_net=0.9216, b_net=1.739, sig_net=((8.0, 15.0, 25.8, 35.0, 43.2), (0.034, 0.028, 0.038, 0.123, 0.362))),
+            SCOOTER: dict(s_net=0.908, b_net=0.615, sig_net=((7.7, 14.7, 26.3, 34.2, 45.6), (0.073, 0.037, 0.043, 0.063, 0.07)))},
+        'cap': {
+            CAR: dict(s_net=0.9217, b_net=1.838, sig_net=((8.1, 14.9, 25.9, 34.8, 42.9), (0.086, 0.03, 0.033, 0.1, 0.269))),
+            SCOOTER: dict(s_net=0.9104, b_net=0.922, sig_net=((7.6, 15.0, 26.2, 33.6, 45.9), (0.027, 0.036, 0.035, 0.064, 0.083)))},
+    },
+}
+
+
+def net_geom(geom, tag, timing):
+    """Copy of a geometry set with the network-cue constants of depth cache `tag` ('frame' or 'cap' fit)."""
+    return {c: ClassGeom(**{**asdict(g), **NET_SETS[tag][timing][c]}) for c, g in geom.items()}
+
+
 @dataclass
 class LiftParams:
     geom: dict = field(default_factory=_default_geom)
@@ -83,6 +139,21 @@ class LiftParams:
     # whose bottom is lower: net cue -28 % in log depth, ground / height cues unbiased). With occ_mask the pixels of
     # nearer boxes (bottom edge lower by > occ_dy px) are excluded from the depth sample; if less than occ_min_frac of
     # the sampling window stays visible, the net cue is dropped.
+    # Track01: per-sequence cue-bias weighting. The cue error tables are fitted on Dev, where ridden scooters are seen from
+    # behind; in a static scene a cue can leave its calibrated domain (S01 side-view scooters: height cue +6 % vs the
+    # network / ground cues, which keep their Dev relation; S02: ground cue +24 %, road pitch). With cue_bias_n > 0 each
+    # cue's residual against the mean of the other two (log depth; confident, unoccluded detections with all three cues,
+    # past frames of this sequence only) is tracked per class; its shrunk median b = median * n / (n + cue_bias_n) is added
+    # as variance, sig_eff^2 = sig^2 + b^2. Only the fusion weights change, never the cue values.
+    cue_bias_n: int = 0
+    cue_bias_window: int = 400    # most recent residuals per class and cue
+    cue_bias_min_score: float = 0.5
+    cue_bias_max_cover: float = 0.02  # skip a detection when another box covers more than this share of it
+    cue_bias_z: tuple = (8.0, 35.0)   # fused-depth range of the samples (where the Dev error tables are well sampled)
+    cue_bias_cls: str = 'Car,Scooter'  # classes it applies to; a car's box height is its rigid body height in any view,
+                                       # a ridden scooter's depends on view and posture (Dev has rear views only)
+    # samples are ridden scooters and cars only: the height prior is calibrated on ridden scooters (an unmerged rider
+    # makes the box ~30 % shorter, Dev M02 rider=0: height cue +26 %), so unridden boxes would bias the estimate
     occ_mask: bool = False
     occ_dy: float = 2.0
     occ_min_frac: float = 0.2
@@ -102,6 +173,12 @@ class LiftParams:
     ground_gate_tol: float = 0.2
     occ_cls: str = 'Car'          # classes (comma list) that use the mask: a thin scooter box minus its occluder is
                                   # mostly background, so masking pushes scooters far (Dev: net +0.8 log)
+    # Track02: leave-one-out consensus of the three depth cues. The cue error tables are fitted on Dev inliers only
+    # (pairs where the cues roughly agree), so a cue that fails outright (net cue reading a nearer occluder, ground cue on
+    # a road slope far away, height cue on a tall van) is outside the model and still pulls the weighted log-mean. With
+    # consensus_k > 0 and >= 3 cues, each cue is compared with the fusion of the others; the worst one is dropped when its
+    # normalised residual |log z_k - m_-k| / sqrt(sig_k^2 + var_-k) exceeds consensus_k (a 3-sigma test, no Dev tuning).
+    consensus_k: float = 0.0
 
     def to_dict(self):
         d = asdict(self)
@@ -251,20 +328,79 @@ def _interp_extrap(z, xs, ys):
     return float(ys[-1] + max(slope, 0.0) * (z - xs[-1]))
 
 
-def fuse(cues, cls, p):
-    g = p.geom[cls]
-    sig = dict(ground=g.sig_ground, height=g.sig_height, net=g.sig_net, pro=g.sig_pro)
+def fuse(cues, cls, p, extra=None):
     vals = [(k, v) for k, v in cues.items() if np.isfinite(v) and v > 0.5]
     if not vals:
         return np.nan, np.nan
+    z, w, lz = _fuse_vals(vals, cls, p, extra)
+    if p.consensus_k > 0 and len(vals) >= 3:
+        r = np.zeros(len(vals))
+        for k in range(len(vals)):
+            o = np.arange(len(vals)) != k
+            m_o = (w[o] * lz[o]).sum() / w[o].sum()
+            r[k] = abs(lz[k] - m_o) / np.sqrt(1.0 / w[k] + 1.0 / w[o].sum())
+        k = int(np.argmax(r))
+        if r[k] > p.consensus_k:
+            z, w, lz = _fuse_vals([kv for i, kv in enumerate(vals) if i != k], cls, p, extra)
+    return z, float(1.0 / np.sqrt(w.sum()))
+
+
+def _fuse_vals(vals, cls, p, extra=None):
+    g = p.geom[cls]
+    sig = dict(ground=g.sig_ground, height=g.sig_height, net=g.sig_net, pro=g.sig_pro)
     # iterate once: sigma depends on range
     z = float(np.exp(np.median([np.log(v) for _, v in vals])))
     interp = _interp_extrap if p.sig_extrap else np.interp
+    ex = extra or {}
     for _ in range(2):
-        w = np.array([1.0 / interp(z, *sig[k]) ** 2 for k, _ in vals])
+        w = np.array([1.0 / (interp(z, *sig[k]) ** 2 + ex.get(k, 0.0)) for k, _ in vals])
         lz = np.array([np.log(v) for _, v in vals])
         z = float(np.exp((w * lz).sum() / w.sum()))
-    return z, float(1.0 / np.sqrt(w.sum()))
+    return z, w, lz
+
+
+class CueBias:
+    """Causal per-sequence bias of each depth cue against the other two (LiftParams.cue_bias_n); see LiftParams.
+
+    var(cls) gives the extra variance per cue for the fusion; update() takes the samples of the current frame, so they
+    only affect later frames."""
+    CUES = ('ground', 'height', 'net')
+
+    def __init__(self, p):
+        self.p = p
+        self.buf = {}
+
+    def var(self, cls):
+        out = {}
+        if cls not in self.p.cue_bias_cls.split(','):
+            return out
+        for c in self.CUES:
+            b = self.buf.get((cls, c))
+            if b:
+                n = len(b)
+                out[c] = (float(np.median(b)) * n / (n + self.p.cue_bias_n)) ** 2
+        return out
+
+    def update(self, samples):
+        for cls, cues in samples:
+            lz = {c: np.log(cues[c]) for c in self.CUES}
+            for c in self.CUES:
+                o = [lz[k] for k in self.CUES if k != c]
+                self.buf.setdefault((cls, c), deque(maxlen=self.p.cue_bias_window)).append(float(lz[c] - np.mean(o)))
+
+
+def _cover(box, boxes):
+    """Largest share of `box` covered by another box of the list."""
+    x1, y1, x2, y2 = box
+    a = max((x2 - x1) * (y2 - y1), 1e-6)
+    best = 0.0
+    for o in boxes:
+        if o is box:
+            continue
+        iw, ih = min(x2, o[2]) - max(x1, o[0]), min(y2, o[3]) - max(y1, o[1])
+        if iw > 0 and ih > 0:
+            best = max(best, iw * ih / a)
+    return best
 
 
 class NetSelfCal:
@@ -295,9 +431,10 @@ class NetSelfCal:
                 self.buf.setdefault((cue, cls), deque(maxlen=self.p.selfcal_window)).append(float(np.log(zg / zn)))
 
 
-def lift_frame(raw, calib, depth_map, p, selfcal=None, pro_map=None):
+def lift_frame(raw, calib, depth_map, p, selfcal=None, pro_map=None, cuebias=None):
     out = []
     samples = []
+    cb_samples = []
     R, t = calib.T_cam_ego[:3, :3], calib.T_cam_ego[:3, 3]
     objs = merge_classes(raw, p, calib.width)
     occ = _occluders(objs, raw[raw[:, 4] >= p.min_score], p) if p.occ_mask else [()] * len(objs)
@@ -322,7 +459,13 @@ def lift_frame(raw, calib, depth_map, p, selfcal=None, pro_map=None):
             zg_, zh_ = cues.get('ground', np.nan), cues.get('height', np.nan)
             if np.isfinite(zg_) and np.isfinite(zh_) and zg_ > p.ground_gate_z and abs(np.log(zg_ / zh_)) > p.ground_gate_tol:
                 cues['ground'] = np.nan
-        zc, rs = fuse(cues, cls, p)
+        zc, rs = fuse(cues, cls, p, cuebias.var(cls) if cuebias is not None else None)
+        if cuebias is not None and score >= p.cue_bias_min_score and (cls == CAR or rider) \
+                and cls in p.cue_bias_cls.split(',') \
+                and p.cue_bias_z[0] <= zc <= p.cue_bias_z[1] \
+                and all(np.isfinite(cues.get(c, np.nan)) and cues.get(c, 0) > 0.5 for c in CueBias.CUES) \
+                and _cover(box, [o[2] for o in objs]) <= p.cue_bias_max_cover:
+            cb_samples.append((cls, {c: cues[c] for c in CueBias.CUES}))
         if not np.isfinite(zc):
             continue
         g = p.geom[cls]
@@ -333,4 +476,6 @@ def lift_frame(raw, calib, depth_map, p, selfcal=None, pro_map=None):
         out.append(Measurement(cls, score, tuple(map(float, box)), xyz, zc, cues, rs, rider))
     if selfcal is not None:
         selfcal.update(samples)        # used from the next frame on
+    if cuebias is not None:
+        cuebias.update(cb_samples)     # used from the next frame on
     return out

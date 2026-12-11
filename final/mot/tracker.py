@@ -123,6 +123,23 @@ class TrackerConfig:
     xwait_min_meas: int = 10
     img_occ_max: float = 1.0                 # moving test only on samples whose box overlaps other detections by at
                                              # most this share of its own area (1.0 = no occlusion guard)
+    # Track01 (static camera), img_mode 'fast': a vehicle crossing at 25 m and 5 m/s moves ~20 px per frame, far above
+    # the 1-2 px box jitter, while the KF test needs ~5 frames (its lateral noise also covers moving-ego pose errors).
+    # The last img_fast_n same-view samples must show BOTH box edges (none at the image border) moving the same way,
+    # step by step (no reversal beyond 2 px, every step >= 1/4 of the fastest one, so a single jump of the box to a
+    # neighbouring vehicle does not count), each by >= img_fast_px, at similar rates (ratio 0.5-2) and at >= v_active
+    # at the camera depth of the box. Partial occlusion / truncation move one edge only. The verdict counts like the KF
+    # test: a Scooter still needs its rider (rider_mode), and the track is latched active ('imgfast').
+    img_fast_n: int = 4
+    img_fast_px: float = 8.0
+    # Track01 (static camera): short-gap coasting. The GT keeps an active vehicle as TRACK through gaps of <= 5 frames
+    # between reliably localised frames; scooters crossing in groups lose their detection for 1-5 frames (occlusion by
+    # neighbours, detector misses). With coast_static = N > 0 a track that was output at its last measured frame keeps
+    # being output at its predicted position for up to N missed frames, only while the camera has not moved since its
+    # last box (same-view test) and the predicted box stays inside the image by coast_margin px (a vehicle leaving the
+    # view is not extrapolated out of it).
+    coast_static: int = 0
+    coast_margin: float = 10.0
     # heading-aware centre offset: the lift places the centre `off_end` behind the visible surface (calibrated on
     # Dev, vehicles seen end-on); seen from the side the centre is only half a vehicle width behind it.
     heading_offset: bool = False
@@ -143,6 +160,12 @@ class TrackerConfig:
     # track born on a near scooter takes, one frame later, an overlapping Car box 12-20 m further along the same ray;
     # the jump becomes a 15-25 m/s velocity and the activity flag latches on a parked car.
     tent_same_class: bool = False
+    # Track02: no track may take a detection of the other class. Car and Scooter look very different and YOLO
+    # rarely flips the class of one object between them; a cross-class match of a confirmed track is an association
+    # error (T2-6: a Scooter track pulled onto a row of parked cars, Test M01 #5 / M03 #17 / M01 #9; a Car track pulled
+    # onto parked scooters, Test M04 #24, Dev #15). Dev: all 33 output rows updated by an other-class detection are
+    # non-TRACK; Test: 260 rows.
+    same_class: bool = False
     # Track02: class-specific caps (m, 0 = use the global ones). Ground / height cues lose ~z^2 / (f h) metres per pixel
     # of box error (1.4 m / px at 50 m), so Car depth errors pass the 4 m scoring radius beyond ~45 m (Dev: median
     # 4.4 m at 40-60 m) while Scooter errors stay ~1 m (the network cue is good on small objects).
@@ -182,12 +205,41 @@ class TrackerConfig:
                                              # reads rho ~ -0.25, i.e. 'moving with the ego' at ~3 m/s)
     flow_defer: bool = False                 # 'confirm': a young track (<= 2 flow_min_n measurements) with fewer than
                                              # flow_min_n flow samples waits instead of latching on the KF test alone
+    # Track02: a scooter waiting in traffic (red light, queue) is TRACK although it does not move (Dev S_465: 42 frames,
+    # never output). It has a rider, stands on the road and is aligned with the lane, so a vehicle driving along the road
+    # sees it end-on (merged rider + scooter box w/h ~0.45). Scooters parked at the curb stand perpendicular to it and are
+    # seen side-on (w/h ~1.1); people sitting on them were the false releases of the plain rider release (Kaggle 2A -1.6).
+    # With rider_release > 0, a Scooter whose lifetime rider share reaches rider_release and whose median box w/h over its
+    # last 10 associated detections is below rider_release_aspect is activated without the motion test. Use together with
+    # scooter_road_min (the road requirement is checked first).
+    rider_release: float = 0.0
+    rider_release_aspect: float = 0.8
+    # Track02: 3D outlier rejection for confirmed tracks. The image association can be right about the box region while
+    # the lifted depth belongs to another object or is a gross cue failure (Test M04: a car tracked at 83-98 m took a
+    # 16 x 34 px box lifted to 49 m; the state jumped 37 m in one frame, the KF learned 11 m/s and the sticky activity
+    # flag latched on a parked car). Down-weighting (robust_d2) still moves the state; with reject_d2 > 0 a confirmed
+    # track whose 3D innovation has Mahalanobis d2 > reject_d2 keeps its state (the box, class votes and cue histories
+    # are still updated); after reject_n consecutive rejections the state itself is taken as wrong and re-initialised at
+    # the measurement with a fresh velocity.
+    reject_d2: float = 0.0
+    reject_n: int = 3
+    # Track02: velocity learned outside the activation range is not trusted. Far-range depth is compressed (all three
+    # cues under-read 60-130 m), so while the ego approaches a parked car the KF learns a false velocity "moving with
+    # the ego"; the activity test is only gated by range, so the track activated on its very first frame inside
+    # act_max_range(_car) (Test M01 #11-13, M03 #16, M04 #13 / #27, Dev #15). With gate_vel_sig > 0, a track that has
+    # been seen outside the range gets gate_vel_sig^2 added to its velocity covariance on its first frame back inside
+    # (a fresh-track velocity prior when = sig_v0), so the activity chi2 must be rebuilt from in-range measurements.
+    # gate_vel_zero=1: re-initialise the velocity instead (v = 0, velocity block = gate_vel_sig^2 I, uncorrelated with
+    # the position), i.e. forget the far-range velocity mean as well, not only its confidence.
+    gate_vel_sig: float = 0.0
+    gate_vel_zero: int = 0
 
 
 class Track:
     __slots__ = ('x', 'P', 'hits', 'tsu', 'age', 'votes', 'active', 'out_id', 'out_cls',
                  'box', 'box_uv', 'box_z', 'uid', 'log', 'hist', 'rider_n', 'meas_n', 'ibox', 'act_by', 'moved_img', 'rider_hist', 'road_hist',
-                 'img_state', 'flow_hist', 'moved_flow')
+                 'img_state', 'flow_hist', 'moved_flow', 'pred_box', 'last_out', 'aspect_hist', 'n_rej',
+                 'out_gate')
     _count = 0
 
     def __init__(self, z, R, cls, score, sig_v0):
@@ -205,6 +257,11 @@ class Track:
         self.img_state = None       # last image-motion verdict ('moving' | 'static' | None)
         self.flow_hist = []         # recent (rho or nan, lateral m/s) optical-flow motion samples
         self.moved_flow = False     # the optical-flow cue has seen this track move (informative, >= flow_move_v)
+        self.pred_box = None        # image box predicted for the current frame (IoU association / coasting)
+        self.last_out = False       # output at its last measured frame (static-camera coasting)
+        self.aspect_hist = []       # recent box width / height of associated detections (rider_release)
+        self.n_rej = 0              # consecutive 3D-rejected measurements (reject_d2)
+        self.out_gate = 0           # 0 never outside the activation range, 1 seen outside, 2 velocity prior reset
         self.x = np.r_[z, 0.0, 0.0]
         self.P = np.zeros((5, 5))
         self.P[:3, :3] = R
@@ -319,6 +376,7 @@ class OnlineTracker:
         self.T_we = T_world_ego
         self.fx = float(cam[1][0, 0]) if cam is not None else None
         self.cx = float(cam[1][0, 2]) if cam is not None else None
+        self.cam_h = 2.0 * float(cam[1][1, 2]) if cam is not None else None
         self._add_flow('ego', T_world_ego[:2, 3])
         if not duplicate:
             self.ego_hist.append((ts * 1e-9, T_world_ego[:2, 3].copy()))
@@ -376,6 +434,8 @@ class OnlineTracker:
                 ncx, ncy = uv[0] + (cx - tr.box_uv[0]) * s, uv[1] + (cy - tr.box_uv[1]) * s
                 hw, hh = 0.5 * (x2 - x1) * s, 0.5 * (y2 - y1) * s
                 pred_boxes[i] = (ncx - hw, ncy - hh, ncx + hw, ncy + hh)
+        for i, tr in enumerate(self.tracks):
+            tr.pred_box = pred_boxes.get(i)
 
         all_t = list(range(len(self.tracks)))
         confirmed = [i for i in all_t if self.tracks[i].hits >= c.min_hits]
@@ -402,7 +462,24 @@ class OnlineTracker:
             tr = self.tracks[ti]
             if c.heading_offset and cam_w is not None:
                 Z[di] = self._heading_shift(tr, Z[di], cam_w)
-            if c.robust_d2 > 0:
+            skip_3d = False
+            if c.reject_d2 > 0 and tr.hits >= c.min_hits:
+                y = Z[di] - tr.x[:3]
+                if float(y @ np.linalg.solve(tr.P[:3, :3] + Rs[di], y)) > c.reject_d2:
+                    tr.n_rej += 1
+                    if tr.n_rej >= c.reject_n:     # consistently far from the state: the state is wrong
+                        tr.x = np.r_[Z[di], 0.0, 0.0]
+                        tr.P = np.zeros((5, 5))
+                        tr.P[:3, :3] = Rs[di]
+                        tr.P[3:, 3:] = np.eye(2) * c.sig_v0 ** 2
+                        tr.hist = []
+                        tr.n_rej = 0
+                    skip_3d = True
+                else:
+                    tr.n_rej = 0
+            if skip_3d:
+                pass
+            elif c.robust_d2 > 0:
                 y = Z[di] - tr.x[:3]
                 d2 = float(y @ np.linalg.solve(tr.P[:3, :3] + Rs[di], y))
                 if d2 > c.robust_d2 and tr.hits < c.min_hits:
@@ -417,7 +494,8 @@ class OnlineTracker:
                     self._update(tr, Z[di], Rs[di])
             else:
                 self._update(tr, Z[di], Rs[di])
-            self._push_hist(tr, ts, Z[di], Rs[di], cam_w)
+            if not skip_3d or tr.n_rej == 0:
+                self._push_hist(tr, ts, Z[di], Rs[di], cam_w)
             tr.meas_n += 1
             tr.rider_n += int(riders[di])
             tr.road_hist.append(roads[di])
@@ -427,6 +505,10 @@ class OnlineTracker:
                     tr.flow_hist.pop(0)
             if len(tr.road_hist) > 10:
                 tr.road_hist.pop(0)
+            if boxes[di] is not None:
+                tr.aspect_hist.append(self._aspect(boxes[di]))
+                if len(tr.aspect_hist) > 10:
+                    tr.aspect_hist.pop(0)
             if c.rider_window > 0:
                 tr.rider_hist.append(bool(riders[di]))
                 if len(tr.rider_hist) > c.rider_window:
@@ -448,6 +530,7 @@ class OnlineTracker:
             self._push_hist(tr, ts, Z[di], Rs[di], cam_w)
             tr.meas_n, tr.rider_n = 1, int(riders[di])
             tr.road_hist = [roads[di]]
+            tr.aspect_hist = [self._aspect(boxes[di])] if boxes[di] is not None else []
             tr.flow_hist = [flows[di]] if flows[di] is not None else []
             tr.rider_hist = [bool(riders[di])] if c.rider_window > 0 else []
             if use_iou and boxes[di] is not None:
@@ -478,20 +561,35 @@ class OnlineTracker:
                 if v < c.flow_static_v:
                     flow_still.add(tr.uid)
         for tr in self.tracks:
-            if tr.hits < c.min_hits or tr.tsu > c.coast_output:
+            if tr.hits < c.min_hits:
                 continue
+            if tr.tsu > c.coast_output and not (c.coast_static > 0 and tr.tsu <= c.coast_static and self._coast_ok(tr)):
+                continue
+            if tr.tsu == 0:
+                tr.last_out = False
             if c.activity_gate and not tr.active:
                 amr = c.act_max_range_car if (c.act_max_range_car > 0 and tr.cls == 'Car') else c.act_max_range
                 if amr > 0:
                     pe = transform(T_ego_world, tr.x[:3])[0]
                     if np.hypot(pe[0], pe[1]) > amr:
+                        if tr.out_gate == 0:
+                            tr.out_gate = 1
                         continue
+                    if c.gate_vel_sig > 0 and tr.out_gate == 1:
+                        tr.out_gate = 2     # first frame back inside: far-range velocity evidence -> fresh prior
+                        if c.gate_vel_zero:
+                            tr.x[3:5] = 0.0
+                            tr.P[3:5, :] = 0.0
+                            tr.P[:, 3:5] = 0.0
+                            tr.P[3:5, 3:5] = np.eye(2) * c.gate_vel_sig ** 2
+                        else:
+                            tr.P[3:5, 3:5] += np.eye(2) * c.gate_vel_sig ** 2
                 tr.active = self._is_active(tr)
                 if not tr.active:
                     continue
             if 'hold' in flags and tr.img_state == 'static' and not tr.moved_img and tr.act_by != 'xwait':
                 continue          # static camera: confidently still and never seen moving -> parked-like, no output
-            if fhold and tr.uid in flow_still and not tr.moved_flow:
+            if fhold and tr.uid in flow_still and not tr.moved_flow and tr.act_by != 'rider_lane':
                 continue          # moving ego: the flow says still and has never seen it move (activated by a velocity
                                   # spike before enough flow samples existed) -> no output while that holds
             pw = tr.x[:3] + np.r_[tr.x[3:5], 0.0] * dt_out
@@ -504,7 +602,24 @@ class OnlineTracker:
                 tr.out_id = str(self.next_id)
                 self.next_id += 1
             out.append((tr.out_id, tr.out_cls, float(p[0]), float(p[1]), float(p[2])))
+            if tr.tsu == 0:
+                tr.last_out = True
         return out
+
+    def _coast_ok(self, tr):
+        """Static-camera coasting: active, output at its last measured frame, camera unmoved since its last box,
+        predicted box inside the image by coast_margin."""
+        c = self.cfg
+        if not (tr.active and tr.last_out and tr.pred_box is not None and tr.ibox and self.cx is not None):
+            return False
+        Ts, T = tr.ibox[-1][4], self.T_we
+        dR = Ts[:3, :3].T @ T[:3, :3]
+        ang = np.arccos(np.clip((np.trace(dR) - 1) / 2, -1, 1))
+        if np.linalg.norm(Ts[:3, 3] - T[:3, 3]) > c.img_pose_tol[0] or ang > c.img_pose_tol[1]:
+            return False
+        x1, y1, x2, y2 = tr.pred_box
+        m = c.coast_margin
+        return x1 >= m and y1 >= 0 and x2 <= 2.0 * self.cx - m and y2 <= self.cam_h - m
 
     def _push_hist(self, tr, ts, z, R, cam_w=None):
         tr.hist.append((ts * 1e-9, np.asarray(z, float), np.linalg.inv(R),
@@ -536,6 +651,9 @@ class OnlineTracker:
                 has_rider = tr.rider_n >= c.rider_min_ratio * max(tr.meas_n, 1)
             if not has_rider:
                 return False            # a scooter without a rider is parked
+            if (c.rider_release > 0 and tr.rider_n >= c.rider_release * max(tr.meas_n, 1) and tr.aspect_hist
+                    and float(np.median(tr.aspect_hist)) < c.rider_release_aspect):
+                return 'rider_lane'     # rider, on the road, lane-aligned (end-on): waiting in traffic
             if c.rider_mode == 'suffice':
                 return 'rider'
             if c.rider_chi2 > 0 and c.activity == 'kf':
@@ -544,6 +662,8 @@ class OnlineTracker:
                 vmin = c.rider_v_active if c.rider_v_active > 0 else c.v_active
                 if np.linalg.norm(v) >= vmin and m2 >= c.rider_chi2:
                     return 'rider_kf'
+        if img == 'moving' and 'fast' in flags:
+            return 'imgfast'              # static camera: clear image motion (after the rider requirement above)
         if veto:
             return None
         fl = self._flow_motion(tr) if c.flow_mode != 'off' else None
@@ -573,6 +693,11 @@ class OnlineTracker:
         rh = [s_[0] for s_ in h if np.isfinite(s_[0])]
         v_rad = abs(float(np.median(rh))) * float(np.linalg.norm(self.v_ego)) if len(rh) >= c.flow_min_inf else None
         return v_lat, v_rad
+
+    @staticmethod
+    def _aspect(box):
+        x1, y1, x2, y2 = box
+        return (x2 - x1) / max(y2 - y1, 1.0)
 
     def _cross_waiting(self, tr):
         c = self.cfg
@@ -666,6 +791,35 @@ class OnlineTracker:
             return None
         return fl[0] * z / self.fx, fl[1] * z / self.fx, -fr[0] * z, fr[1] * z
 
+    def _edges_fast(self, samples):
+        """Fast static-camera motion test on a few samples: both box edges move the same way, step by step."""
+        c = self.cfg
+        x1 = np.array([s_[5] for s_ in samples])
+        x2 = np.array([s_[6] for s_ in samples])
+        if x1.min() <= 3.0 or x2.max() >= 2.0 * self.cx - 3.0:
+            return False
+        dt = samples[-1][0] - samples[0][0]
+        if dt <= 1e-3:
+            return False
+        d1, d2 = x1[-1] - x1[0], x2[-1] - x2[0]
+        if d1 * d2 <= 0 or min(abs(d1), abs(d2)) < c.img_fast_px:
+            return False
+        r = abs(d1) / abs(d2)
+        if not 0.5 <= r <= 2.0:
+            return False
+        sg = np.sign(d1)
+        if (sg * np.diff(x1)).min() < -2.0 or (sg * np.diff(x2)).min() < -2.0:
+            return False
+        # steady motion: every step at >= 1/4 of the fastest step (a box jumping once to a neighbouring parked
+        # vehicle gives one large step and near-zero others)
+        st = np.diff(np.array([s_[0] for s_ in samples]))
+        for x in (x1, x2):
+            v = sg * np.diff(x) / np.maximum(st, 1e-3)
+            if v.min() < 0.25 * v.max():
+                return False
+        z = float(np.median([s_[3] for s_ in samples]))
+        return min(abs(d1), abs(d2)) / dt * z / self.fx >= c.v_active
+
     def _edges_moving(self, samples):
         """Lateral motion seen by BOTH box edges (same sign, similar rate, each significant and >= v_active / 2).
         Partial occlusion or truncation moves only one edge, so it does not count; the box-height (radial) rate is
@@ -710,6 +864,8 @@ class OnlineTracker:
                 break                      # camera moved since this sample: older samples are not comparable
             same.append(smp)
         same.reverse()
+        if 'fast' in self._img_flags() and len(same) >= c.img_fast_n and self._edges_fast(same[-c.img_fast_n:]):
+            return 'moving'
         if len(same) < c.img_min_n:
             return None
         if self._edges_moving(same[-c.img_move_n:]):
@@ -884,7 +1040,7 @@ class OnlineTracker:
                 for ib, (b, di) in enumerate(db):
                     if iou[ia, ib] < c.iou_min:
                         continue
-                    if c.tent_same_class and tr.hits < c.min_hits and cls_d[di] != tr.cls:
+                    if cls_d[di] != tr.cls and (c.same_class or (c.tent_same_class and tr.hits < c.min_hits)):
                         continue
                     S = tr.P[:3, :3] + Rs[di]
                     y = Z[di] - tr.x[:3]
@@ -896,7 +1052,7 @@ class OnlineTracker:
                 tr = self.tracks[ti]
                 HPH = tr.P[:3, :3]
                 for b, di in enumerate(didx):
-                    if c.tent_same_class and tr.hits < c.min_hits and cls_d[di] != tr.cls:
+                    if cls_d[di] != tr.cls and (c.same_class or (c.tent_same_class and tr.hits < c.min_hits)):
                         continue
                     S = HPH + Rs[di]
                     y = Z[di] - tr.x[:3]
