@@ -1,0 +1,68 @@
+name: final_mot
+services:
+  mot:
+    image: final_mot:cu128
+    container_name: final_mot
+    user: "${MOT_UID:-1000}:${MOT_GID:-1000}"
+    init: true
+    shm_size: '8gb'
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      PYTHONDONTWRITEBYTECODE: '1'
+      # Model weight caches live under outputs/cache (the only writable mount)
+      HF_HOME: /workspace/final/outputs/cache/hf
+      TORCH_HOME: /workspace/final/outputs/cache/torch
+      YOLO_CONFIG_DIR: /workspace/final/outputs/cache/ultralytics
+    volumes:
+      # Whole repo read-only (data/ and .git for create_run.py); only outputs is writable
+      - ..:/workspace:ro
+      - ./outputs:/workspace/final/outputs:rw
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    command: [sleep, infinity]
+
+  # RViz viewer (ROS 2 Humble). Only reads the repo; replays finished runs (scripts/dev.sh rviz / replay).
+  rviz:
+    image: osrf/ros:humble-desktop
+    container_name: final_mot_rviz
+    profiles: [rviz]
+    user: "${MOT_UID:-1000}:${MOT_GID:-1000}"
+    init: true
+    environment:
+      DISPLAY: ${DISPLAY:-:0}
+      XAUTHORITY: /tmp/mot.Xauthority
+      QT_X11_NO_MITSHM: '1'
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: all
+      __NV_PRIME_RENDER_OFFLOAD: '1'
+      __GLX_VENDOR_LIBRARY_NAME: nvidia
+      ROS_DOMAIN_ID: '43'
+      ROS_LOCALHOST_ONLY: '1'
+      ROS_LOG_DIR: /tmp/roslog
+      HOME: /tmp/rviz-home
+      PYTHONDONTWRITEBYTECODE: '1'
+    volumes:
+      - ..:/workspace:ro
+      - /tmp/.X11-unix:/tmp/.X11-unix:ro
+      - ${MOT_XAUTHORITY:-/run/user/1000/gdm/Xauthority}:/tmp/mot.Xauthority:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    working_dir: /workspace/final
+    command:
+      - bash
+      - -c
+      - |
+        source /opt/ros/humble/setup.bash
+        mkdir -p /tmp/rviz-home /tmp/roslog
+        exec rviz2 -d /workspace/final/config/mot.rviz
