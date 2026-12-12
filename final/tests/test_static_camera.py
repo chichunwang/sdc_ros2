@@ -45,6 +45,37 @@ class EdgesFastTest(unittest.TestCase):
         self.assertFalse(self.tr._edges_fast(samples(x1, [100 + 21 * k for k in range(4)])))
 
 
+class BorderEntryTest(unittest.TestCase):
+    def setUp(self):
+        self.tr = OnlineTracker(TrackerConfig(img_mode='hold,fast', img_border_n=3))
+        self.tr.fx, self.tr.cx = FX, CX
+
+    def test_entering_from_left_is_moving(self):
+        self.assertTrue(self.tr._border_entry(samples([0, 0, 0], [30 + 21 * k for k in range(3)])))
+
+    def test_entering_from_right_is_moving(self):
+        W = 2 * CX
+        self.assertTrue(self.tr._border_entry(samples([W - 30 - 21 * k for k in range(3)], [W] * 3)))
+
+    def test_parked_truncated_box_is_not_moving(self):
+        self.assertFalse(self.tr._border_entry(samples([0, 0, 0], [60, 61, 60])))
+
+    def test_single_jump_is_not_moving(self):
+        self.assertFalse(self.tr._border_entry(samples([0, 0, 0], [40, 40, 80])))
+
+    def test_box_off_the_border_is_not_used(self):
+        self.assertFalse(self.tr._border_entry(samples([10, 31, 52], [130, 151, 172])))
+
+    def test_image_motion_uses_it_only_when_enabled(self):
+        tr = type('Tr', (), {})()
+        tr.ibox = samples([0, 0, 0], [30 + 21 * k for k in range(3)])
+        self.tr.T_we = np.eye(4)
+        self.assertEqual(self.tr.image_motion(tr), 'moving')
+        off = OnlineTracker(TrackerConfig(img_mode='hold,fast'))
+        off.fx, off.cx, off.T_we = FX, CX, np.eye(4)
+        self.assertIsNone(off.image_motion(tr))
+
+
 @unittest.skipUnless((ROOT / 'outputs/cache/seg/m2f_cs/S01.npz').exists(), 'S01 caches missing')
 class CapturePosGeomTest(unittest.TestCase):
     """geom_static=cappos: capture-time position constants, frame-time error tables, only while the ego is static."""
@@ -131,7 +162,8 @@ class StaticOnlinePrefixTest(unittest.TestCase):
         from mot.pipeline import run_sequence, variant
         v = ('rider_mode=require+rider_min_ratio=0.5+unmatched_iou=0.5+act_max_range=55+ego_radial_kappa=0.1'
              '+img=hold,fast+seg=m2f_cs+xwait=1+out_t=lagstatic+coast_static=3+geom_static=cappos'
-             '+same_class=1+depth=moge2+act_max_range_car=45+lift.cue_bias_n=30+lift.cue_bias_cls=Scooter')
+             '+same_class=1+depth=moge2+act_max_range_car=45+lift.cue_bias_n=30+lift.cue_bias_cls=Scooter'
+             '+img_border_n=3')
         cfg = variant(v)
         _, dets = load_cache(ROOT / 'outputs/cache/det' / cfg.det_tag / 'S01.json')
         z = np.load(ROOT / 'outputs/cache/depth' / cfg.depth_tag / 'S01.npz')

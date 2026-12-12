@@ -179,6 +179,23 @@ class LiftParams:
     # consensus_k > 0 and >= 3 cues, each cue is compared with the fusion of the others; the worst one is dropped when its
     # normalised residual |log z_k - m_-k| / sqrt(sig_k^2 + var_-k) exceeds consensus_k (a 3-sigma test, no Dev tuning).
     consensus_k: float = 0.0
+    # Track02: physical error model of the ground cue beyond the calibrated range. The ground depth is h / tan(theta),
+    # theta = depression of the box-bottom ray, so a road pitch / slope error d_theta gives dz / z = z d_theta / h: a
+    # constant inverse-depth error, i.e. a relative error that grows linearly with the depth the cue itself reads
+    # (Test M01: a parked car's ground cue reads 98-166 m while its height and net cues agree on 40-50 m; with the
+    # clamped Dev table the fused depth sits at 67-78 m, then collapses after the car enters the activation range and
+    # the KF learns 20 m/s). With ground_sig_own the ground cue's relative std is max(table(z), s_last * z_ground /
+    # z_last) once its own reading z_ground exceeds the last knot z_last (s_last = table value there); inside the Dev
+    # range nothing changes, and no new constant is fitted.
+    ground_sig_own: bool = False
+    ground_sig_own_cls: str = 'Car,Scooter'   # classes ground_sig_own applies to (comma list)
+    # Track01: Car height cue on side-cut boxes. A car entering the image from the side shows its front / rear corner
+    # first; the hood or boot is lower than the roof, so the box height is too small and H / h reads too far until the
+    # roof is inside the image (Test S01 / S02, side-cut Car boxes at 8-45 m: height cue vs network cue +0.70 log at
+    # w/h < 0.3, +0.35 at 0.3-0.5, like uncut boxes from ~0.7; Dev M02 has 4 side-cut Car boxes). The far birth depth
+    # then becomes a false approaching velocity in the KF. With cut_car_wh > 0, a Car box cut by the left / right border
+    # whose w/h is below cut_car_wh drops its height cue, as side-cut Scooter boxes always do.
+    cut_car_wh: float = 0.0
 
     def to_dict(self):
         d = asdict(self)
@@ -317,6 +334,8 @@ def depth_cues(calib, cls, box, net_d, p, pro_d=np.nan):
         cues['pro'] = float(g.s_pro * pro_d + g.b_pro) if np.isfinite(pro_d) else np.nan
     if side_cut:
         cues['height'] = np.nan if cls == SCOOTER else cues['height']
+        if cls == CAR and p.cut_car_wh > 0 and (x2 - x1) < p.cut_car_wh * (y2 - y1):
+            cues['height'] = np.nan
     return cues
 
 
@@ -352,8 +371,14 @@ def _fuse_vals(vals, cls, p, extra=None):
     z = float(np.exp(np.median([np.log(v) for _, v in vals])))
     interp = _interp_extrap if p.sig_extrap else np.interp
     ex = extra or {}
+    def sd(k, v, z):
+        s_ = interp(z, *sig[k])
+        if k == 'ground' and p.ground_sig_own and v > sig[k][0][-1] and cls in p.ground_sig_own_cls.split(','):
+            s_ = max(s_, sig[k][1][-1] * v / sig[k][0][-1])
+        return s_
+
     for _ in range(2):
-        w = np.array([1.0 / (interp(z, *sig[k]) ** 2 + ex.get(k, 0.0)) for k, _ in vals])
+        w = np.array([1.0 / (sd(k, v, z) ** 2 + ex.get(k, 0.0)) for k, v in vals])
         lz = np.array([np.log(v) for _, v in vals])
         z = float(np.exp((w * lz).sum() / w.sum()))
     return z, w, lz

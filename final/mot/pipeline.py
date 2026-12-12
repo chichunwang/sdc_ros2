@@ -161,9 +161,34 @@ def load_flow(cfg, seq):
     return {k: (v['dt'], np.array(v['boxes'], float).reshape(len(v['boxes']), -1)) for k, v in d.items()}
 
 
-def flow_feature(entry, box, z_eq=None):
-    """(r_par, r_perp, plx, dt, z_raw, z_eq) of the cached box equal to `box` (same merge), or None.
-    z_eq: the measurement's fused depth expressed in raw-network units (the scale of the cached static prediction)."""
+# Signed Dev error table of the DAv2 network depth cue (dav2L_518, frame-time constants), log(z_net / z_true) per
+# sig_net knot: (z knots, median mu, lower semi-spread s_lo = q50 - q16, upper semi-spread s_hi = q84 - q50).
+# Same pairs, inlier rule, affine constants and range bins as the lift's sig_net table (scripts/t2/net_err_signed.py).
+# sig_net is 1.4826 x median |log error| about ZERO, so the network's one-sided compression of far depths (cars: mu
+# -0.12 at 35 m, -0.24 at 43 m, while q84 stays near 0) is folded into a symmetric 0.17 / 0.36. For a static object
+# the flow ratio rho = z_net / z_true - 1, so its band is [exp(mu - k s_lo) - 1, exp(mu + k s_hi) - 1]
+# (TrackerConfig.flow_rho_signed).
+FLOW_NET_ERR = {
+    'Car': ((7.8, 14.9, 25.8, 35.0, 43.3), (-0.021, 0.0, 0.019, -0.117, -0.242), (0.102, 0.02, 0.04, 0.146, 0.214),
+            (0.064, 0.04, 0.029, 0.13, 0.189)),
+    'Scooter': ((7.7, 14.7, 26.3, 34.2, 45.6), (-0.025, -0.005, 0.025, -0.026, -0.051),
+                (0.049, 0.041, 0.056, 0.047, 0.026), (0.087, 0.036, 0.035, 0.054, 0.035)),
+}
+
+
+def net_err_band(cls, z):
+    """(mu, s_lo, s_hi) of the network depth's signed log error at depth z (FLOW_NET_ERR, clamped beyond the knots)."""
+    t = FLOW_NET_ERR.get(cls)
+    if t is None:
+        return (np.nan, np.nan, np.nan)
+    return tuple(float(np.interp(z, t[0], v)) for v in t[1:])
+
+
+def flow_feature(entry, box, z_eq=None, sig_raw=np.nan, band=(np.nan, np.nan, np.nan)):
+    """(r_par, r_perp, plx, dt, z_raw, z_eq, sig_raw, band) of the cached box equal to `box` (same merge), or None.
+    z_eq: the measurement's fused depth expressed in raw-network units (the scale of the cached static prediction).
+    sig_raw: relative std of the network depth the static prediction is made with (its Dev error table at this depth).
+    band: (mu, s_lo, s_hi) of that network depth's signed log error at this depth (net_err_band)."""
     if entry is None:
         return None
     dt, B = entry
@@ -173,7 +198,8 @@ def flow_feature(entry, box, z_eq=None):
     if np.abs(B[i, :4] - np.asarray(box)).max() > 0.6:
         return None
     z_raw = float(B[i, 7]) if B.shape[1] > 7 else np.nan
-    return float(B[i, 4]), float(B[i, 5]), float(B[i, 6]), float(dt), z_raw, np.nan if z_eq is None else float(z_eq)
+    return (float(B[i, 4]), float(B[i, 5]), float(B[i, 6]), float(dt), z_raw, np.nan if z_eq is None else float(z_eq),
+            float(sig_raw), tuple(float(v) for v in band))
 
 
 def run_sequence(dataset, role, seq, cfg, dets, depth, depth_pro=None, seg=None):
@@ -237,7 +263,8 @@ def run_sequence(dataset, role, seq, cfg, dets, depth, depth_pro=None, seg=None)
         fe = flow.get(fr.id) if flow is not None else None
         tdets = [(m.cls, m.xyz, m.score, meas_cov(m.xyz, cam_c, m.rel_sig, cfg.noise), m.box, m.rider,
                   road_share(lab, m.box, fr.calib.width),
-                  flow_feature(fe, m.box, (m.zc - fg[m.cls].b_net) / fg[m.cls].s_net)) for m in meas]
+                  flow_feature(fe, m.box, (m.zc - fg[m.cls].b_net) / fg[m.cls].s_net,
+                               float(np.interp(m.zc, *fg[m.cls].sig_net)), net_err_band(m.cls, m.zc))) for m in meas]
         cam = (fr.calib.T_cam_ego, fr.calib.K, fr.calib.D)
         out = tracker.step(t_meas, T_meas, tdets, duplicate=fr.duplicate, cam=cam, out_pose=T_out, out_ts_ns=t_out)
         t2 = time.perf_counter()

@@ -75,6 +75,11 @@ def main():
                                       r_birth=ev[('birth', tr.uid)][1], f_birth=ev[('birth', tr.uid)][0],
                                       r_gate=g[1], in_gate=fr.index - g[0], v=float(np.hypot(*v)), chi2=m2,
                                       hits=tr.hits)
+                    fl = trk._flow_motion(tr) if c.flow_mode != 'off' else None
+                    rh = [s_[0] for s_ in tr.flow_hist[-c.flow_n:] if np.isfinite(s_[0])]
+                    ev[tr.uid].update(fl_lat=fl[0] if fl else np.nan,
+                                      fl_rad=fl[1] if fl and fl[1] is not None else np.nan,
+                                      rho=float(np.median(rh)) if rh else np.nan, n_fl=len(tr.flow_hist[-c.flow_n:]))
                 if tr.out_id is not None:
                     by_out[tr.out_id] = tr.uid
             for oid, cls, x, y, z in out:
@@ -102,7 +107,7 @@ def main():
                      net_m=float(np.linalg.norm(P[-1] - P[0])), v_net=float(np.linalg.norm(P[-1] - P[0]) / max(dur, 0.1)))
             rows.append(e)
     keys = ['seq', 'out_id', 'out_cls', 'act_by', 'n', 'nT', 'nI', 'nN', 'r_birth', 'r_gate', 'in_gate', 'r_act', 'v',
-            'chi2', 'net_m', 'v_net', 'f_birth', 'f_act', 'hits']
+            'chi2', 'net_m', 'v_net', 'f_birth', 'f_act', 'hits', 'fl_lat', 'fl_rad', 'rho', 'n_fl']
     print(' '.join('%7s' % k[:7] for k in keys))
     for e in sorted(rows, key=lambda e: (e['seq'], int(e['out_id']))):
         print(' '.join(('%7.1f' % e[k]) if isinstance(e[k], float) else '%7s' % e[k] for k in keys))

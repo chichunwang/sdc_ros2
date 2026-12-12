@@ -166,3 +166,107 @@ class UnmatchedAssignmentTest(unittest.TestCase):
         import numpy as np
         cost = np.array([[0.1, np.inf, 0.9], [np.inf, 0.2, np.inf]])
         self.assertEqual(sorted(_assign_with_unmatched(cost, 0.5)), [(0, 0), (1, 1)])
+
+
+class FlowRhoToleranceTest(unittest.TestCase):
+    """flow_rho_k: radial optical-flow motion counts only beyond the network depth's error (Track02 parked cars)."""
+
+    @staticmethod
+    def tracker_with_flow(k, samples, v_ego=10.0):
+        trk = OnlineTracker(TrackerConfig(flow_rho_k=k))
+        trk.v_ego = np.array([v_ego, 0.0])
+        tr = type('T', (), {})()
+        tr.flow_hist = list(samples)
+        return trk, tr
+
+    def test_default_is_off(self):
+        self.assertEqual(TrackerConfig().flow_rho_k, 0.0)
+
+    def test_depth_error_sized_rho_is_not_radial_motion(self):
+        # parked car: rho -0.25 from a ~10 % network depth error (sig 0.1); 2.5 m/s 'radial motion' at a 10 m/s ego
+        s = [(-0.25, 0.1, 0.1)] * 8
+        trk, tr = self.tracker_with_flow(0.0, s)
+        self.assertAlmostEqual(trk._flow_motion(tr)[1], 2.5)
+        trk, tr = self.tracker_with_flow(3.0, s)
+        self.assertAlmostEqual(trk._flow_motion(tr)[1], 0.0)
+
+    def test_moving_car_keeps_radial_motion(self):
+        # oncoming car: rho +0.9 at the same depth error keeps (0.9 - 0.3) * 10 = 6 m/s
+        trk, tr = self.tracker_with_flow(3.0, [(0.9, 0.1, 0.1)] * 8)
+        self.assertAlmostEqual(trk._flow_motion(tr)[1], 6.0)
+
+    def test_samples_without_tolerance_are_unchanged(self):
+        trk, tr = self.tracker_with_flow(3.0, [(-0.25, 0.1)] * 8)
+        self.assertAlmostEqual(trk._flow_motion(tr)[1], 2.5)
+
+
+class FlowRhoSignedTest(unittest.TestCase):
+    """flow_rho_signed: the static rho band follows the network depth's signed (one-sided at range) Dev error."""
+
+    @staticmethod
+    def tracker_with_flow(samples, signed=1, k=3.0, v_ego=10.0):
+        trk = OnlineTracker(TrackerConfig(flow_rho_k=k, flow_rho_signed=signed))
+        trk.v_ego = np.array([v_ego, 0.0])
+        tr = type('T', (), {})()
+        tr.flow_hist = list(samples)
+        return trk, tr
+
+    # car at 43 m: symmetric sig 0.358; signed mu -0.242, s_lo 0.214, s_hi 0.189 -> band [-0.59, +0.38] at k = 3
+    FAR = (0.358, -0.242, 0.214, 0.189)
+
+    def test_default_is_off(self):
+        self.assertEqual(TrackerConfig().flow_rho_signed, 0)
+
+    def test_oncoming_car_at_range_is_radial_motion(self):
+        s = [(0.7, 0.1) + self.FAR] * 8
+        trk, tr = self.tracker_with_flow(s, signed=0)
+        self.assertAlmostEqual(trk._flow_motion(tr)[1], 0.0)          # 0.7 - 3 * 0.358 < 0
+        trk, tr = self.tracker_with_flow(s)
+        hi = np.expm1(-0.242 + 3 * 0.189)
+        self.assertAlmostEqual(trk._flow_motion(tr)[1], (0.7 - hi) * 10.0)
+        self.assertGreater(trk._flow_motion(tr)[1], 3.0)
+
+    def test_compressed_parked_car_stays_static(self):
+        # parked car at 43 m read near by the network: rho -0.45 is inside the lower band
+        trk, tr = self.tracker_with_flow([(-0.45, 0.1) + self.FAR] * 8)
+        self.assertAlmostEqual(trk._flow_motion(tr)[1], 0.0)
+
+    def test_moving_with_ego_beyond_lower_band(self):
+        trk, tr = self.tracker_with_flow([(-0.9, 0.1) + self.FAR] * 8)
+        lo = np.expm1(-0.242 - 3 * 0.214)
+        self.assertAlmostEqual(trk._flow_motion(tr)[1], (lo + 0.9) * 10.0)
+
+    def test_upper_only_mode_keeps_symmetric_negative_side(self):
+        # mode 2: rho +0.7 uses the signed upper edge, rho -0.9 keeps |rho| - k sig (0.9 - 1.074 < 0 -> static)
+        trk, tr = self.tracker_with_flow([(0.7, 0.1) + self.FAR] * 8, signed=2)
+        self.assertAlmostEqual(trk._flow_motion(tr)[1], (0.7 - np.expm1(-0.242 + 3 * 0.189)) * 10.0)
+        trk, tr = self.tracker_with_flow([(-0.9, 0.1) + self.FAR] * 8, signed=2)
+        self.assertAlmostEqual(trk._flow_motion(tr)[1], 0.0)
+        near = (0.024, 0.0, 0.02, 0.04)      # car at 15 m: symmetric 3 sig = 0.072, signed lower edge -0.058
+        trk, tr = self.tracker_with_flow([(-0.07, 0.1) + near] * 8, signed=2)
+        self.assertAlmostEqual(trk._flow_motion(tr)[1], 0.0)
+        trk, tr = self.tracker_with_flow([(-0.07, 0.1) + near] * 8, signed=1)
+        self.assertGreater(trk._flow_motion(tr)[1], 0.0)
+
+    def test_samples_without_band_fall_back_to_symmetric(self):
+        trk, tr = self.tracker_with_flow([(-0.25, 0.1, 0.1)] * 8)
+        self.assertAlmostEqual(trk._flow_motion(tr)[1], 0.0)
+        trk, tr = self.tracker_with_flow([(0.9, 0.1, 0.1)] * 8)
+        self.assertAlmostEqual(trk._flow_motion(tr)[1], 6.0)
+
+
+class NetErrBandTest(unittest.TestCase):
+    """pipeline.FLOW_NET_ERR shares the lift's sig_net knots (same Dev pairs) and clamps beyond them."""
+
+    def test_knots_match_sig_net(self):
+        from mot.pipeline import FLOW_NET_ERR
+        from mot.lift import LiftParams
+        g = LiftParams().geom
+        for cls in ('Car', 'Scooter'):
+            self.assertEqual(tuple(FLOW_NET_ERR[cls][0]), tuple(g[cls].sig_net[0]))
+
+    def test_band_interpolates_and_clamps(self):
+        from mot.pipeline import net_err_band
+        self.assertEqual(net_err_band('Car', 43.3), (-0.242, 0.214, 0.189))
+        self.assertEqual(net_err_band('Car', 80.0), (-0.242, 0.214, 0.189))
+        self.assertTrue(all(np.isnan(v) for v in net_err_band('Truck', 20.0)))

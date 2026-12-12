@@ -132,6 +132,13 @@ class TrackerConfig:
     # test: a Scooter still needs its rider (rider_mode), and the track is latched active ('imgfast').
     img_fast_n: int = 4
     img_fast_px: float = 8.0
+    # Track01 (static camera), img_mode 'fast': border entry. A box touching the left (right) image border in all of its
+    # last img_border_n same-view samples is truncated, so the two-edge test above skips it, and the KF test waits for
+    # the depth to settle (a vehicle entering from the side activates 4-5 frames late). Here its inner edge alone must
+    # move away from the border step by step (no step back beyond 2 px, every step >= 1/4 of the fastest), by
+    # >= img_fast_px in total and at >= v_active at the box's camera depth. The verdict counts like the fast test
+    # (a Scooter still needs its rider). 0 = off.
+    img_border_n: int = 0
     # Track01 (static camera): short-gap coasting. The GT keeps an active vehicle as TRACK through gaps of <= 5 frames
     # between reliably localised frames; scooters crossing in groups lose their detection for 1-5 frames (occlusion by
     # neighbours, detector misses). With coast_static = N > 0 a track that was output at its last measured frame keeps
@@ -205,6 +212,22 @@ class TrackerConfig:
                                              # reads rho ~ -0.25, i.e. 'moving with the ego' at ~3 m/s)
     flow_defer: bool = False                 # 'confirm': a young track (<= 2 flow_min_n measurements) with fewer than
                                              # flow_min_n flow samples waits instead of latching on the KF test alone
+    # Track02: rho = z_used / z_true - 1 for a static object, z_used = the network depth the static parallax is
+    # predicted with, so a network depth error e alone gives |rho| ~ |e| (Test: parked cars at 25-45 m read rho -0.1 to
+    # -0.4, i.e. 1-4 m/s 'radial motion' at a 10 m/s ego, and pass the 1 m/s confirm test; moving cars read |rho| >= 0.6).
+    # With flow_rho_k > 0 only the part of |rho| beyond flow_rho_k x the network depth's relative std at this depth (its
+    # Dev error table, passed with each flow sample) counts as radial motion: |v_rad| = max(0, |rho| - k sig) * |v_ego|.
+    flow_rho_k: float = 0.0
+    # The network depth error is one-sided at range (DAv2 compresses far depths: Dev cars log error median -0.12 at
+    # 35 m, -0.24 at 43 m, q84 ~ 0), but the sig table folds that bias into a symmetric spread (0.17 / 0.36), so
+    # |rho| - k sig also cancels the rho ~ +0.7 of oncoming cars at 30-45 m (Test: 2-6 frames late). With
+    # flow_rho_signed (needs flow_rho_k > 0) the static band is [exp(mu - k s_lo) - 1, exp(mu + k s_hi) - 1] from the
+    # signed Dev table passed with each sample (pipeline.FLOW_NET_ERR) and only the part of the median rho outside
+    # it counts as radial motion. 1: both edges signed; 2: only the upper edge (rho > 0) signed, rho < 0 keeps
+    # |rho| - k sig: the negative tail also holds box contamination by background / occluders (Dev q2.5 -0.25 at
+    # 10-20 m, Test M01 parked car rho -0.27 at 25-30 m), which the signed semi-spread underestimates, while a
+    # network depth reading far (rho > 0 for a static object) stays rare at every range.
+    flow_rho_signed: int = 0
     # Track02: a scooter waiting in traffic (red light, queue) is TRACK although it does not move (Dev S_465: 42 frames,
     # never output). It has a rider, stands on the road and is aligned with the lane, so a vehicle driving along the road
     # sees it end-on (merged rider + scooter box w/h ~0.45). Scooters parked at the curb stand perpendicular to it and are
@@ -413,7 +436,9 @@ class OnlineTracker:
                         r_par, plx = r_par + plx - plx2, plx2
                     zcam = float((cam[0][:3, :3] @ p_ego + cam[0][:3, 3])[2])
                     rho = r_par / plx if plx >= c.flow_plx_min else np.nan
-                    fl = (rho, r_perp * zcam / float(cam[1][0, 0]) / max(fdt, 1e-3))
+                    band = tuple(fl[7]) if len(fl) > 7 else (np.nan, np.nan, np.nan)
+                    fl = (rho, r_perp * zcam / float(cam[1][0, 0]) / max(fdt, 1e-3),
+                          float(fl[6]) if len(fl) > 6 else np.nan) + band
                 flows.append(fl)
         sc = np.array(sc)
         high = list(np.flatnonzero(sc >= c.high_score))
@@ -691,8 +716,21 @@ class OnlineTracker:
             return None
         v_lat = abs(float(np.median([s_[1] for s_ in h])))
         rh = [s_[0] for s_ in h if np.isfinite(s_[0])]
-        v_rad = abs(float(np.median(rh))) * float(np.linalg.norm(self.v_ego)) if len(rh) >= c.flow_min_inf else None
-        return v_lat, v_rad
+        if len(rh) < c.flow_min_inf:
+            return v_lat, None
+        m = float(np.median(rh))
+        a = abs(m)
+        if c.flow_rho_k > 0:
+            bd = [s_[3:6] for s_ in h if np.isfinite(s_[0]) and len(s_) > 5 and np.all(np.isfinite(s_[3:6]))]
+            tol = [s_[2] for s_ in h if np.isfinite(s_[0]) and len(s_) > 2 and np.isfinite(s_[2])]
+            if c.flow_rho_signed and bd and (c.flow_rho_signed == 1 or m > 0):
+                mu, s_lo, s_hi = np.median(np.array(bd, float), axis=0)
+                lo = float(np.expm1(mu - c.flow_rho_k * s_lo))
+                hi = float(np.expm1(mu + c.flow_rho_k * s_hi))
+                a = max(0.0, m - hi, lo - m)
+            elif tol:
+                a = max(0.0, a - c.flow_rho_k * float(np.median(tol)))
+        return v_lat, a * float(np.linalg.norm(self.v_ego))
 
     @staticmethod
     def _aspect(box):
@@ -791,6 +829,32 @@ class OnlineTracker:
             return None
         return fl[0] * z / self.fx, fl[1] * z / self.fx, -fr[0] * z, fr[1] * z
 
+    def _border_entry(self, samples):
+        """Static-camera border-entry test: a box truncated by the left/right image border in every sample, whose inner
+        edge moves away from that border step by step at >= v_active."""
+        c = self.cfg
+        x1 = np.array([s_[5] for s_ in samples])
+        x2 = np.array([s_[6] for s_ in samples])
+        W = 2.0 * self.cx
+        if x1.max() <= 3.0 and x2.min() < W - 3.0:
+            e, sg = x2, 1.0                # entering from the left: the right edge moves right
+        elif x2.min() >= W - 3.0 and x1.max() > 3.0:
+            e, sg = x1, -1.0               # entering from the right: the left edge moves left
+        else:
+            return False
+        t = np.array([s_[0] for s_ in samples])
+        dt = t[-1] - t[0]
+        if dt <= 1e-3:
+            return False
+        d = sg * (e[-1] - e[0])
+        if d < c.img_fast_px or (sg * np.diff(e)).min() < -2.0:
+            return False
+        v = sg * np.diff(e) / np.maximum(np.diff(t), 1e-3)
+        if v.min() < 0.25 * v.max():
+            return False
+        z = float(np.median([s_[3] for s_ in samples]))
+        return d / dt * z / self.fx >= c.v_active
+
     def _edges_fast(self, samples):
         """Fast static-camera motion test on a few samples: both box edges move the same way, step by step."""
         c = self.cfg
@@ -864,11 +928,14 @@ class OnlineTracker:
                 break                      # camera moved since this sample: older samples are not comparable
             same.append(smp)
         same.reverse()
-        if 'fast' in self._img_flags() and len(same) >= c.img_fast_n and self._edges_fast(same[-c.img_fast_n:]):
+        fast = 'fast' in self._img_flags()
+        if fast and len(same) >= c.img_fast_n and self._edges_fast(same[-c.img_fast_n:]):
             return 'moving'
+        border = (fast and c.img_border_n > 0 and len(same) >= c.img_border_n
+                  and self._border_entry(same[-c.img_border_n:]))
         if len(same) < c.img_min_n:
-            return None
-        if self._edges_moving(same[-c.img_move_n:]):
+            return 'moving' if border else None
+        if self._edges_moving(same[-c.img_move_n:]) or border:
             return 'moving'
         st = self._image_velocity(same[-c.img_static_n:])
         if st is not None:
