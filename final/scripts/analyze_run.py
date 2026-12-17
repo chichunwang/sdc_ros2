@@ -7,6 +7,7 @@
 04_hota_breakdown   (Dev) HOTA / DetA / AssA vs alpha, Car vs Scooter
 05_error_vs_range   (Dev) centre error of the nearest output vs GT range; measurement depth error by cue
 06_track_timeline   (Dev) GT tracks vs output tracks over frames (coverage / ID fragmentation)
+07_fan_bev          metric camera footprint, ground texture, Car and Scooter, 35 m reference
 Charts never modify predictions. Failures are written to analysis_status.json.
 """
 import csv
@@ -267,7 +268,7 @@ def main(run):
     run = Path(run)
     out = run / 'analysis'
     out.mkdir(exist_ok=True)
-    made, errors = [], []
+    made, errors, fan_inputs = [], [], {}
     info = json.loads((run / 'test_info.json').read_text())
     gt = {r['Id']: json.loads(r['Target']) for r in read_csv(DATASETS['02'] / 'development/development_solution.csv')}
     for tag, track, role in (('dev_submission', '02', 'development'), ('submission_1', '01', 'test'),
@@ -280,6 +281,18 @@ def main(run):
             man = read_csv(run / ('%s_frame_manifest.csv' % tag))
             tim = read_csv(run / ('%s_timings.csv' % tag))
             seqs = sorted({r['sequence'] for r in man})
+            for seq in seqs:
+                try:
+                    from fan_bev import chart
+                    ids = [r['Id'] for r in man if r['sequence'] == seq]
+                    fig, source = chart(DATASETS[track], role, seq, ids, trk,
+                                        gt if role == 'development' else None, track == '01')
+                    name = f'07_fan_bev_{tag}_{seq}'
+                    save(fig, out, name, made)
+                    source['calibration_sha256'] = digest(DATASETS[track] / 'calibration' / (seq + '.json'))
+                    fan_inputs[name] = source
+                except Exception:
+                    errors.append(traceback.format_exc())
             poses = poses_for(track, role, seqs)
             bev(out, tag, trk, poses, gt if role == 'development' else None, made)
             det_stats(out, tag, det, trk, man, made)
@@ -291,7 +304,8 @@ def main(run):
         except Exception:  # noqa: BLE001
             errors.append(traceback.format_exc())
     srcs = {p.name: digest(p) for p in run.glob('*.csv')}
-    (out / 'manifest.json').write_text(json.dumps(dict(run=run.name, charts=made, inputs_sha256=srcs), indent=1))
+    (out / 'manifest.json').write_text(json.dumps(dict(run=run.name, charts=made, inputs_sha256=srcs,
+                                                       fan_inputs=fan_inputs), indent=1))
     (out / 'README.md').write_text('# %s analysis\n\n%s\n\nCharts: %s\n' % (run.name, __doc__, ', '.join(made)))
     if errors:
         (out / 'analysis_status.json').write_text(json.dumps(dict(status='partial', errors=errors), indent=1))

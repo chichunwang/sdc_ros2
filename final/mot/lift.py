@@ -3,7 +3,7 @@
 Steps per frame (uses only this frame's image-derived data and the fixed calibration):
 1. class mapping: COCO car -> Car; motorcycle / bicycle -> Scooter. A person box that sits on a
    motorcycle is merged into it (rider + scooter is one object). Cross-class duplicates are removed.
-2. three independent depth cues for the camera depth z_c of the object's 3D centre:
+2. three depth cues for the camera depth z_c of the object's 3D centre:
    - ground: ray through the undistorted bottom-centre of the box hits the road plane z = -h_g
      (ego frame), then the centre lies `off` metres further along the horizontal ray;
    - height: z_c = H / h_n with h_n the normalised box height (pinhole, class height prior H);
@@ -14,10 +14,13 @@ Steps per frame (uses only this frame's image-derived data and the fixed calibra
 All model constants live in `LiftParams` and are calibrated on the Development set (M02).
 """
 from collections import deque
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, asdict, replace
 
 import cv2
 import numpy as np
+
+from .contact import shared_variance
+from .road_plane import rot_normal
 
 CAR, SCOOTER = 'Car', 'Scooter'
 COCO_TO_CLS = {2: CAR, 3: SCOOTER, 1: SCOOTER}
@@ -99,6 +102,23 @@ GEOM_SETS = {'frame': _default_geom, 'cap': _capture_geom, 'cappos': _capture_po
 #   moge2: MoGe-2 ViT-L (microsoft/moge-2-vitl, metric point map, horizontal FoV from the calibrated fx), cached by
 #          scripts/cache_depth_new.py; see doc 07 section 7 for source commit, weights revision / SHA256 and licences.
 NET_SETS = {
+    # MetricAnything students. M02 calibration with the same box protocol as MoGe-2, 2026-12-14.
+    'ma_depth': {
+        'frame': {
+            CAR: dict(s_net=0.8464, b_net=2.261, sig_net=((8.0, 15.0, 25.8, 35.0, 43.2), (0.083, 0.037, 0.027, 0.114, 0.292))),
+            SCOOTER: dict(s_net=0.791, b_net=1.554, sig_net=((7.7, 14.7, 26.3, 34.2, 45.6), (0.064, 0.025, 0.021, 0.034, 0.064)))},
+        'cap': {
+            CAR: dict(s_net=0.8488, b_net=2.313, sig_net=((8.1, 14.9, 25.9, 34.8, 42.9), (0.117, 0.028, 0.03, 0.067, 0.273))),
+            SCOOTER: dict(s_net=0.7933, b_net=1.882, sig_net=((7.6, 15.0, 26.2, 33.6, 45.9), (0.084, 0.023, 0.02, 0.032, 0.091)))},
+    },
+    'ma_point': {
+        'frame': {
+            CAR: dict(s_net=0.8385, b_net=2.728, sig_net=((8.0, 15.0, 25.8, 35.0, 43.2), (0.057, 0.043, 0.045, 0.17, 0.312))),
+            SCOOTER: dict(s_net=0.78, b_net=2.215, sig_net=((7.7, 14.7, 26.3, 34.2, 45.6), (0.093, 0.027, 0.057, 0.034, 0.08)))},
+        'cap': {
+            CAR: dict(s_net=0.8306, b_net=2.969, sig_net=((8.1, 14.9, 25.9, 34.8, 42.9), (0.029, 0.045, 0.043, 0.128, 0.291))),
+            SCOOTER: dict(s_net=0.7832, b_net=2.537, sig_net=((7.6, 15.0, 26.2, 33.6, 45.9), (0.088, 0.026, 0.052, 0.043, 0.085)))},
+    },
     'moge2': {
         'frame': {
             CAR: dict(s_net=0.9216, b_net=1.739, sig_net=((8.0, 15.0, 25.8, 35.0, 43.2), (0.034, 0.028, 0.038, 0.123, 0.362))),
@@ -110,9 +130,10 @@ NET_SETS = {
 }
 
 
-def net_geom(geom, tag, timing):
+def net_geom(geom, tag, timing, scooter_tag=''):
     """Copy of a geometry set with the network-cue constants of depth cache `tag` ('frame' or 'cap' fit)."""
-    return {c: ClassGeom(**{**asdict(g), **NET_SETS[tag][timing][c]}) for c, g in geom.items()}
+    return {c: ClassGeom(**{**asdict(g), **NET_SETS[scooter_tag if c == SCOOTER and scooter_tag else tag][timing][c]})
+            for c, g in geom.items()}
 
 
 @dataclass
@@ -147,6 +168,9 @@ class LiftParams:
     # as variance, sig_eff^2 = sig^2 + b^2. Only the fusion weights change, never the cue values.
     cue_bias_n: int = 0
     cue_bias_window: int = 400    # most recent residuals per class and cue
+    # Track01: road-plane normal (camera frame, pointing up) measured from road markings by mot.road_plane for this
+    # static sequence. None keeps the ego-frame plane z = -h_ground. The camera height above the plane is unchanged.
+    ground_n: tuple = None
     cue_bias_min_score: float = 0.5
     cue_bias_max_cover: float = 0.02  # skip a detection when another box covers more than this share of it
     cue_bias_z: tuple = (8.0, 35.0)   # fused-depth range of the samples (where the Dev error tables are well sampled)
@@ -155,6 +179,12 @@ class LiftParams:
     # samples are ridden scooters and cars only: the height prior is calibrated on ridden scooters (an unmerged rider
     # makes the box ~30 % shorter, Dev M02 rider=0: height cue +26 %), so unridden boxes would bias the estimate
     occ_mask: bool = False
+    # Reporting-only occlusion mask (Track01): the measurement keeps the unmasked depth for association, activity and
+    # the tracking filter; a second centre, fused with the network depth sampled without the pixels of nearer boxes
+    # (occ_cls, occ_dy, occ_min_frac as occ_mask), goes to the reporting filter only. Dev M02: occ_mask on the full
+    # pipeline raised the car LocA but lost 17 car TPs through the activity test (t1_24a).
+    occ_report: bool = False
+    semantic_depth: int = 0       # prefer road-user pixels inside the depth patch when they form a majority
     occ_dy: float = 2.0
     occ_min_frac: float = 0.2
     occ_other_score: float = 0.3  # COCO person / bus / truck boxes at or above this score also count as occluders
@@ -171,6 +201,12 @@ class LiftParams:
     # by more than ground_gate_tol in log depth.
     ground_gate_z: float = 0.0
     ground_gate_tol: float = 0.2
+    # Track01: ground-vs-net gate for cars without a height cue (side-cut boxes, lift.cut_car_wh). With only ground and
+    # net left, a road pitch error moves the ground cue far (S02 ground/height +22 %, car #8 entering the right edge:
+    # ground 40-43 m, net 25 m, full-view lane later at ~26 m), and the fused depth lands between the two. With
+    # ground_gate_net > 0 the ground cue is dropped when log(ground / net) exceeds it; one-sided because pitch and
+    # near-horizon errors push the ground cue far. Current-frame cues only.
+    ground_gate_net: float = 0.0
     occ_cls: str = 'Car'          # classes (comma list) that use the mask: a thin scooter box minus its occluder is
                                   # mostly background, so masking pushes scooters far (Dev: net +0.8 log)
     # Track02: leave-one-out consensus of the three depth cues. The cue error tables are fitted on Dev inliers only
@@ -196,6 +232,23 @@ class LiftParams:
     # then becomes a false approaching velocity in the KF. With cut_car_wh > 0, a Car box cut by the left / right border
     # whose w/h is below cut_car_wh drops its height cue, as side-cut Scooter boxes always do.
     cut_car_wh: float = 0.0
+    # Track01: smooth (Huber) cue fusion. A single cue can fail outright on one frame (net cue reading an occluder or a
+    # background patch: Test S02 scooter net 12.3 m vs ground 37.4 / height 28.9 m; a bottom-occluded box), and the
+    # weighted log-mean follows it by 5-10 m. consensus_k drops the worst cue with a hard per-frame test, so the fused
+    # depth steps whenever the dropped cue alternates between frames. With huber_c > 0 and >= 3 cues, each cue's weight
+    # is multiplied by min(1, huber_c / r_k), r_k its normalised leave-one-out residual (as in consensus_k), iterated
+    # with the cue sigmas re-evaluated at the current fused depth (IRLS); the fused std is 1 / sqrt(sum w h), so a
+    # disagreeing detection also carries a larger covariance into the tracker. Continuous in the cue values.
+    huber_c: float = 0.0
+    # Historical overlap suppression. Some light trucks and vans are valid Car targets.
+    # YOLO sometimes puts a car box on the same vehicle (Test S02 minibus:
+    # bus 0.74 + car 0.63 on one box, output as Car). With bus_truck_iou > 0 a COCO car box is dropped when a bus / truck
+    # box with score >= 0.3 and >= the car's own score overlaps it with IoU >= bus_truck_iou (when YOLO prefers 'car',
+    # e.g. a van-like cab at car 0.59 / truck 0.47, the car box stays).
+    bus_truck_iou: float = 0.0
+    commercial: int = 0  # require geometry and semantic evidence for light/box trucks
+    # Inflate only the reporting filter's ray variance when depth cues are mutually inconsistent.
+    report_scatter: int = 0
 
     def to_dict(self):
         d = asdict(self)
@@ -212,6 +265,12 @@ class Measurement:
     cues: dict            # cue -> camera depth (nan when unavailable)
     rel_sig: float        # fused relative depth std
     rider: bool = False   # Scooter: a person box was merged as rider
+    ray_var_scale: float = 1.0
+    contact: dict = None
+    net_weight: float = 0.0  # fractional contribution to fused log depth
+    xyz_report: np.ndarray = None  # LiftParams.occ_report: centre for the reporting filter (None = xyz)
+    ground_weight: float = 0.0
+    shares: dict = None   # fractional weight of each cue in the fused log depth (diagnostics)
 
 
 def _iou(a, b):
@@ -222,15 +281,24 @@ def _iou(a, b):
     return inter / u if u > 0 else 0.0
 
 
-def merge_classes(raw, p, width=1440):
+def merge_classes(raw, p, width=1440, *, commercial=None):
     """raw (n,6) COCO boxes -> list of (cls, score, box, coco_cls)."""
     raw = raw[raw[:, 4] >= p.min_score]
+    if p.bus_truck_iou > 0 and len(raw):
+        kinds = (5,) if commercial is not None else (5, 7)
+        big = raw[np.isin(raw[:, 5], kinds) & (raw[:, 4] >= 0.3)]
+        if len(big):
+            drop = [i for i, row in enumerate(raw) if int(row[5]) == 2 and any(
+                _iou(row[:4], b[:4]) >= p.bus_truck_iou and b[4] >= row[4] for b in big)]
+            raw = np.delete(raw, drop, axis=0)
     persons = raw[raw[:, 5] == 0]
     objs = []
     for x1, y1, x2, y2, s, c in raw[np.argsort(-raw[:, 4])]:
         cls = COCO_TO_CLS.get(int(c))
-        if int(c) == 7 and p.truck_as_car > 0:
-            cls, s = CAR, s * p.truck_as_car
+        if int(c) == 7:
+            weight = p.truck_as_car if commercial is None else commercial.get((x1, y1, x2, y2), 0.)
+            if weight > 0:
+                cls, s = CAR, s * weight
         if cls is None:
             continue
         box = [x1, y1, x2, y2]
@@ -245,6 +313,8 @@ def merge_classes(raw, p, width=1440):
                     break
         objs.append([cls, float(s), box, int(c), rider])
     # cross-class + duplicate suppression on the original (vehicle) boxes
+    if commercial is not None:
+        objs.sort(key=lambda o: -o[1])
     keep = []
     for o in objs:
         if all(_iou(o[2], k[2]) < p.nms_iou for k in keep):
@@ -257,7 +327,7 @@ def _undistort(calib, pts):
     return cv2.undistortPoints(pts, calib.K, calib.D)[:, 0]   # normalised image coordinates
 
 
-def sample_depth(depth_map, box, full_hw=(928, 1440), excl=(), min_frac=0.2):
+def sample_depth(depth_map, box, full_hw=(928, 1440), excl=(), min_frac=0.2, labels=None):
     """Median of the network depth in the central-lower part of the box; pixels inside `excl` boxes (nearer
     occluders) are left out, and nan is returned when less than `min_frac` of the window stays visible."""
     if depth_map is None:
@@ -272,6 +342,10 @@ def sample_depth(depth_map, box, full_hw=(928, 1440), excl=(), min_frac=0.2):
     patch = depth_map[r0:r1, c0:c1]
     if not patch.size:
         return np.nan
+    foreground = None
+    if labels is not None:
+        region = labels[r0:r1, c0:c1]
+        foreground = (region >= 11) & (region <= 18)
     if len(excl):
         keep = np.ones(patch.shape, bool)
         for ex1, ey1, ex2, ey2 in excl:
@@ -281,6 +355,10 @@ def sample_depth(depth_map, box, full_hw=(928, 1440), excl=(), min_frac=0.2):
         if keep.mean() < min_frac:
             return np.nan
         patch = patch[keep]
+        if foreground is not None:
+            foreground = foreground[keep]
+    if foreground is not None and foreground.mean() >= .5:
+        patch = patch[foreground]
     return float(np.median(patch))
 
 
@@ -300,6 +378,19 @@ def _occluders(objs, raw, p):
     return out
 
 
+def _ground_cam(n, d, nb, off):
+    """Ground cue with a plane given in the camera frame: n . X = -d (n unit, pointing up, d = camera height)."""
+    r = np.array([nb[0], nb[1], 1.0])
+    s = float(n @ r)
+    if s > -1e-4:
+        return np.nan
+    P = (-d / s) * r
+    hor = r - s * n
+    hor /= np.linalg.norm(hor)
+    z = float((P + off * hor)[2])
+    return z if z > 0.5 else np.nan
+
+
 def depth_cues(calib, cls, box, net_d, p, pro_d=np.nan):
     g = p.geom[cls]
     R, t = calib.T_cam_ego[:3, :3], calib.T_cam_ego[:3, 3]
@@ -316,7 +407,9 @@ def depth_cues(calib, cls, box, net_d, p, pro_d=np.nan):
     zg = np.nan
     if 'ground' in p.use and not bottom_cut:
         ray = R.T @ np.array([nb[0], nb[1], 1.0])
-        if ray[2] < -1e-4:
+        if p.ground_n is not None:
+            zg = _ground_cam(np.asarray(p.ground_n, float), g.h_ground + C[2], nb, g.off)
+        elif ray[2] < -1e-4:
             tt = (-g.h_ground - C[2]) / ray[2]
             P = C + tt * ray
             hor = np.array([ray[0], ray[1], 0.0])
@@ -348,10 +441,15 @@ def _interp_extrap(z, xs, ys):
 
 
 def fuse(cues, cls, p, extra=None):
+    return _fusion(cues, cls, p, extra)[:2]
+
+
+def _fusion(cues, cls, p, extra=None, *, shares=None):
+    """Return depth, relative sigma and a variance multiplier for the reporting filter."""
     vals = [(k, v) for k, v in cues.items() if np.isfinite(v) and v > 0.5]
     if not vals:
-        return np.nan, np.nan
-    z, w, lz = _fuse_vals(vals, cls, p, extra)
+        return np.nan, np.nan, 1.0
+    z, w, lz = _fuse_vals(vals, cls, p, extra, p.huber_c if len(vals) >= 3 else 0.0)
     if p.consensus_k > 0 and len(vals) >= 3:
         r = np.zeros(len(vals))
         for k in range(len(vals)):
@@ -360,11 +458,34 @@ def fuse(cues, cls, p, extra=None):
             r[k] = abs(lz[k] - m_o) / np.sqrt(1.0 / w[k] + 1.0 / w[o].sum())
         k = int(np.argmax(r))
         if r[k] > p.consensus_k:
-            z, w, lz = _fuse_vals([kv for i, kv in enumerate(vals) if i != k], cls, p, extra)
-    return z, float(1.0 / np.sqrt(w.sum()))
+            vals.pop(k)
+            z, w, lz = _fuse_vals(vals, cls, p, extra)
+    if shares is not None:
+        shares.update((k, float(f)) for (k, _), f in zip(vals, w / w.sum()))
+    scale = 1.0
+    if p.report_scatter and len(w) > 1:
+        # One fitted parameter (log depth). With consistent independent cues, Q is approximately
+        # chi-squared with n-1 degrees of freedom. Above its 99th percentile use the observed
+        # reduced chi-square instead of trusting the nominal variance of incompatible cues.
+        dof = len(w) - 1
+        q = float(w @ np.square(lz - np.log(z)))
+        if q > (0.0, 6.635, 9.210, 11.345)[dof]:
+            scale = q / dof
+    return z, float(1.0 / np.sqrt(w.sum())), scale
 
 
-def _fuse_vals(vals, cls, p, extra=None):
+def _loo_resid(w, lz, h):
+    """Normalised leave-one-out residual of each cue against the (h-weighted) log-mean of the others."""
+    n = len(lz)
+    r = np.zeros(n)
+    for k in range(n):
+        o = np.arange(n) != k
+        wo = (w[o] * h[o]).sum()
+        r[k] = abs(lz[k] - (w[o] * h[o] * lz[o]).sum() / wo) / np.sqrt(1.0 / w[k] + 1.0 / wo)
+    return r
+
+
+def _fuse_vals(vals, cls, p, extra=None, huber_c=0.0):
     g = p.geom[cls]
     sig = dict(ground=g.sig_ground, height=g.sig_height, net=g.sig_net, pro=g.sig_pro)
     # iterate once: sigma depends on range
@@ -377,11 +498,15 @@ def _fuse_vals(vals, cls, p, extra=None):
             s_ = max(s_, sig[k][1][-1] * v / sig[k][0][-1])
         return s_
 
-    for _ in range(2):
+    lz = np.array([np.log(v) for _, v in vals])
+    h = np.ones(len(vals))
+    # huber_c > 0 (LiftParams.huber_c): IRLS, each weight times min(1, c / r_k), sigmas re-evaluated at the current z
+    for _ in range(6 if huber_c > 0 else 2):
         w = np.array([1.0 / (sd(k, v, z) ** 2 + ex.get(k, 0.0)) for k, v in vals])
-        lz = np.array([np.log(v) for _, v in vals])
-        z = float(np.exp((w * lz).sum() / w.sum()))
-    return z, w, lz
+        if huber_c > 0:
+            h = np.minimum(1.0, huber_c / np.maximum(_loo_resid(w, lz, h), 1e-9))
+        z = float(np.exp((w * h * lz).sum() / (w * h).sum()))
+    return z, w * h, lz
 
 
 class CueBias:
@@ -456,35 +581,129 @@ class NetSelfCal:
                 self.buf.setdefault((cue, cls), deque(maxlen=self.p.selfcal_window)).append(float(np.log(zg / zn)))
 
 
-def lift_frame(raw, calib, depth_map, p, selfcal=None, pro_map=None, cuebias=None):
+def contact_cues(calib, cls, box, p, evidence, mode, net_d, pro_d, extra):
+    """Keep the image box for association and sampling. Only geometry uses the predicted bottom."""
+    x1, y1, x2, y2 = map(float, box)
+    adjusted = (x1, y1, x2, y2 + evidence.shift_px)
+    if evidence.pitch_deg and p.ground_n is not None:
+        p = replace(p, ground_n=rot_normal(p.ground_n, evidence.pitch_deg, 0.))
+    cues = depth_cues(calib, cls, adjusted, net_d, p, pro_d)
+    added = {}
+    if evidence.sigma_px > 0:
+        probe = depth_cues(calib, cls, (*adjusted[:3], adjusted[3]-1.), net_d, p, pro_d)
+        keys = ('ground',) if mode == 'ground' else ('ground', 'height')
+        jac = {k: np.log(probe[k] / cues[k]) for k in keys
+               if min(probe[k], cues[k]) > .5 and np.isfinite(probe[k] + cues[k])}
+        added = shared_variance(jac, evidence.sigma_px)
+        for key, var in added.items():
+            extra[key] = extra.get(key, 0.) + var
+    # Contact point in ego coordinates, before the class-specific centre offset.
+    R, t = calib.T_cam_ego[:3, :3], calib.T_cam_ego[:3, 3]
+    n = np.asarray(p.ground_n) if p.ground_n is not None else R[:, 2]
+    u, v = .5*(x1+x2), adjusted[3]
+    ray = np.r_[_undistort(calib, [[u, v]])[0], 1.]
+    d = p.geom[cls].h_ground - (R.T @ t)[2]
+    xyz = R.T @ (-d / (n @ ray) * ray - t) if n @ ray < -1e-4 else [np.nan]*3
+    diag = dict(vars(evidence), u=u, v=v, gx=xyz[0], gy=xyz[1], gz=xyz[2],
+                var_ground=added.get('ground', 0.), var_height=added.get('height', 0.))
+    return cues, adjusted, diag
+
+
+def commercial_boxes(raw, calib, depth, labels, p):
+    """Use current-frame evidence only. Do not assign a sedan height to a cargo box."""
+    if depth is None or labels is None:
+        raise ValueError('Commercial classification needs metric depth and semantic labels')
+    weights = {}
+    scale = np.array([labels.shape[1]/calib.width, labels.shape[0]/calib.height])
+    for l, t, r, b, s, kind in raw:
+        if kind != 7 or s < .25 or b >= calib.height-p.border or t <= p.border:
+            continue
+        box = (l, t, r, b)
+        # A bus or an already measured passenger vehicle must not generate a second detection.
+        if any(k in (2, 5) and score >= .5 and _iou(box, (x, y, u, v)) >= .5
+               for x, y, u, v, score, k in raw):
+            continue
+        a, y, u, v = np.rint(np.array(box)*np.tile(scale, 2)).astype(int)
+        inside = labels[max(0, y):v, max(0, a):u]
+        if not inside.size or np.mean(inside == 15) > .25 or np.mean(np.isin(inside, [13, 14])) < .4:
+            continue
+        z = depth_cues(calib, CAR, box, sample_depth(depth, box), p)
+        zg, zn = z['ground'], z['net']
+        if not (1 < zg < 90 and 1 < zn < 90 and .7 < zg/zn < 1.4):
+            continue
+        mid = .5*(l+r)
+        bot, top = _undistort(calib, [[mid, b], [mid, t]])
+        height = (bot[1]-top[1])*np.sqrt(zg*zn)
+        if not 1.35 <= height <= 3.85:
+            continue
+        # A cropped truck may sustain an existing confirmed track, never start one.
+        clipped = l <= p.border or r >= calib.width-p.border
+        weights[box] = .49 if clipped else .8
+    return weights
+
+
+def lift_frame(raw, calib, depth_map, p, selfcal=None, pro_map=None, cuebias=None, labels=None,
+               instance_sample=None, scooter_map=None, contact=None, surface=None):
     out = []
     samples = []
     cb_samples = []
     R, t = calib.T_cam_ego[:3, :3], calib.T_cam_ego[:3, 3]
-    objs = merge_classes(raw, p, calib.width)
+    commercial = commercial_boxes(raw, calib, depth_map, labels, p) if p.commercial else None
+    objs = merge_classes(raw, p, calib.width, commercial=commercial)
+    evidence = contact.observe(objs, raw, calib, p.border) if contact is not None else [None] * len(objs)
+    object_depth = instance_sample(objs) if instance_sample is not None else {}
+    foreground = labels if p.semantic_depth else None
+    if p.semantic_depth:
+        if depth_map is None or labels is None:
+            raise ValueError('semantic_depth requires both depth and labels')
+        if labels.shape != depth_map.shape:
+            foreground = cv2.resize(labels, depth_map.shape[::-1], interpolation=cv2.INTER_NEAREST)
     occ = _occluders(objs, raw[raw[:, 4] >= p.min_score], p) if p.occ_mask else [()] * len(objs)
-    for (cls, score, box, coco, rider), excl in zip(objs, occ):
+    occ_r = _occluders(objs, raw[raw[:, 4] >= p.min_score], p) if p.occ_report and not p.occ_mask else [()] * len(objs)
+    for index, ((cls, score, box, coco, rider), excl) in enumerate(zip(objs, occ)):
         if cls not in p.occ_cls.split(','):
             excl = ()
-        net_d = sample_depth(depth_map, box, excl=excl, min_frac=p.occ_min_frac) if 'net' in p.use else np.nan
+        # A rejected or missing instance mask must fall back to the same model as its calibration.
+        source = scooter_map if cls == SCOOTER and scooter_map is not None else depth_map
+        net_d = np.nan
+        if index in object_depth:
+            net_d = object_depth[index]
+        elif 'net' in p.use:
+            net_d = sample_depth(source, box, excl=excl, min_frac=p.occ_min_frac, labels=foreground)
         pro_d = sample_depth(pro_map, box) if cls in p.pro_classes else np.nan
-        cues = depth_cues(calib, cls, box, net_d, p, pro_d)
-        if selfcal is not None and p.selfcal_ref == 'net':
-            if 'ground' in cues and 'net' in cues:
-                samples.append(('ground', cls, score, cues['net'], cues['ground']))
-                cues['ground'] = cues['ground'] * np.exp(selfcal.log_gain(cls, 'ground'))
-        elif selfcal is not None:
-            for cue in ('net', 'pro'):
-                if cue in cues:
-                    samples.append((cue, cls, score, cues['ground'], cues[cue]))
-                    cues[cue] = cues[cue] * np.exp(selfcal.log_gain(cls, cue))
-        if coco == 7:
-            cues['height'] = np.nan       # the car height prior does not hold for trucks
-        if p.ground_gate_z > 0:
-            zg_, zh_ = cues.get('ground', np.nan), cues.get('height', np.nan)
-            if np.isfinite(zg_) and np.isfinite(zh_) and zg_ > p.ground_gate_z and abs(np.log(zg_ / zh_)) > p.ground_gate_tol:
-                cues['ground'] = np.nan
-        zc, rs = fuse(cues, cls, p, cuebias.var(cls) if cuebias is not None else None)
+        extra = cuebias.var(cls) if cuebias is not None else {}
+        geom_box, diag = box, None
+        if evidence[index] is not None:
+            cues, geom_box, diag = contact_cues(calib, cls, box, p, evidence[index], contact.mode, net_d, pro_d, extra)
+        else:
+            cues = depth_cues(calib, cls, box, net_d, p, pro_d)
+        def finish(cues, record):
+            # selfcal gains (samples recorded once, for the association depth), truck rule and ground gates
+            if selfcal is not None and p.selfcal_ref == 'net':
+                if 'ground' in cues and 'net' in cues:
+                    if record:
+                        samples.append(('ground', cls, score, cues['net'], cues['ground']))
+                    cues['ground'] = cues['ground'] * np.exp(selfcal.log_gain(cls, 'ground'))
+            elif selfcal is not None:
+                for cue in ('net', 'pro'):
+                    if cue in cues:
+                        if record:
+                            samples.append((cue, cls, score, cues['ground'], cues[cue]))
+                        cues[cue] = cues[cue] * np.exp(selfcal.log_gain(cls, cue))
+            if coco == 7:
+                cues['height'] = np.nan       # the car height prior does not hold for trucks
+            if p.ground_gate_z > 0:
+                zg_, zh_ = cues.get('ground', np.nan), cues.get('height', np.nan)
+                if np.isfinite(zg_) and np.isfinite(zh_) and zg_ > p.ground_gate_z and abs(np.log(zg_ / zh_)) > p.ground_gate_tol:
+                    cues['ground'] = np.nan
+            if p.ground_gate_net > 0 and cls == CAR and not np.isfinite(cues.get('height', np.nan)):
+                zg_, zn_ = cues.get('ground', np.nan), cues.get('net', np.nan)
+                if np.isfinite(zg_) and np.isfinite(zn_) and zn_ > 0 and np.log(zg_ / zn_) > p.ground_gate_net:
+                    cues['ground'] = np.nan
+            return cues
+        cues = finish(cues, True)
+        shares = {}
+        zc, rs, scale = _fusion(cues, cls, p, extra, shares=shares)
         if cuebias is not None and score >= p.cue_bias_min_score and (cls == CAR or rider) \
                 and cls in p.cue_bias_cls.split(',') \
                 and p.cue_bias_z[0] <= zc <= p.cue_bias_z[1] \
@@ -494,11 +713,36 @@ def lift_frame(raw, calib, depth_map, p, selfcal=None, pro_map=None, cuebias=Non
         if not np.isfinite(zc):
             continue
         g = p.geom[cls]
-        x1, y1, x2, y2 = box
+        x1, y1, x2, y2 = geom_box
         n = _undistort(calib, [[0.5 * (x1 + x2), y1 + g.kappa * (y2 - y1)]])[0]
         pc = np.array([n[0] * zc, n[1] * zc, zc])
         xyz = R.T @ (pc - t)
-        out.append(Measurement(cls, score, tuple(map(float, box)), xyz, zc, cues, rs, rider))
+        xyz_report = None
+        if (occ_r[index] and cls in p.occ_cls.split(',') and 'net' in p.use and index not in object_depth):
+            net_r = sample_depth(source, box, excl=occ_r[index], min_frac=p.occ_min_frac, labels=foreground)
+            if evidence[index] is not None:
+                cues_r, box_r, _ = contact_cues(calib, cls, box, p, evidence[index], contact.mode, net_r, pro_d, extra)
+            else:
+                cues_r, box_r = depth_cues(calib, cls, box, net_r, p, pro_d), box
+            zc_r = _fusion(finish(cues_r, False), cls, p, extra)[0]
+            if np.isfinite(zc_r):
+                a1, b1, a2, b2 = box_r
+                n_r = _undistort(calib, [[0.5 * (a1 + a2), b1 + g.kappa * (b2 - b1)]])[0]
+                xyz_report = R.T @ (np.array([n_r[0] * zc_r, n_r[1] * zc_r, zc_r]) - t)
+        if surface is not None and np.isfinite(cues.get('ground', np.nan)):
+            delta = surface.delta(box, g.h_ground, p.border, cues)
+            if abs(delta) > 1e-6:
+                revised = dict(cues, ground=cues['ground'] + delta)
+                noise = extra
+                if surface.mode == 'uncertainty':
+                    # Impose a floor, avoiding double counting the empirical variance.
+                    prior = np.interp(zc, *g.sig_ground)**2
+                    noise = dict(extra, ground=max(extra.get('ground', 0.), surface.variance(zc)-prior))
+                depth = _fusion(revised, cls, p, noise)[0]
+                if np.isfinite(depth):
+                    xyz_report = R.T @ (pc * (depth / zc) - t)
+        out.append(Measurement(cls, score, tuple(map(float, box)), xyz, zc, cues, rs, rider, scale, diag,
+                               shares.get('net', 0.), xyz_report, shares.get('ground', 0.), dict(shares)))
     if selfcal is not None:
         selfcal.update(samples)        # used from the next frame on
     if cuebias is not None:

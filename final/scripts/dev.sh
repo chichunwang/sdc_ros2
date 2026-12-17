@@ -18,12 +18,12 @@ case "${1:-help}" in
   rviz)  # (re)start the RViz window
          exec "${COMPOSE[@]}" --profile rviz up -d --force-recreate rviz ;;
   rviz-stop) exec "${COMPOSE[@]}" --profile rviz rm -sf rviz ;;
-  replay)  # replay a finished run: scripts/dev.sh replay outputs/run/<run> [--tag dev_submission|submission_1|submission_2] [--seq M02] [--fps 5]
+  replay)  # replay a finished run: scripts/dev.sh replay outputs/run/<run> [--compare RUN] [--tag TAG] [--seq M02] [--start 0 --stop 50] [--fps 5]
          shift
          if [ -z "$(docker ps -q -f name=^final_mot_rviz$ -f status=running)" ]; then
            "${COMPOSE[@]}" --profile rviz up -d rviz; sleep 3
          fi
          docker exec final_mot_rviz pkill -f rviz_replay.py || true
-         exec docker exec -d final_mot_rviz bash -c "source /opt/ros/humble/setup.bash && python3 /workspace/final/scripts/rviz_replay.py $* > /tmp/roslog/replay.log 2>&1" ;;
+         exec docker exec -d final_mot_rviz bash -c 'source /opt/ros/humble/setup.bash && exec python3 /workspace/final/scripts/rviz_replay.py "$@" > /tmp/roslog/replay.log 2>&1' replay "$@" ;;
   *) echo 'usage: scripts/dev.sh {build|up|down|shell|exec COMMAND...|gpu|test|rviz|rviz-stop|replay RUN [opts]}' ;;
 esac

@@ -50,6 +50,8 @@ class StaticCameraOnlineTest(unittest.TestCase):
         from mot.detect import load_cache
         from mot.pipeline import variant, run_sequence
         names = ['selfcal+img=suffice,hold+headoff']
+        if (ROOT / 'outputs/cache/det/yolo11x_1440_tta/S01.json').exists() and (ROOT / 'outputs/cache/depth/moge2/S01.npz').exists() and (ROOT / 'outputs/cache/seg/m2f_cs/S01.npz').exists():
+            names.extend(['t1_18d', 't1_18e'])
         if (ROOT / 'outputs/cache/seg/m2f_cs/S01.npz').exists():
             names.append('rider_mode=require+rider_min_ratio=0.5+unmatched_iou=0.5+act_max_range=55+ego_radial_kappa=0.1'
                          '+img=hold+seg=m2f_cs+xwait=1')

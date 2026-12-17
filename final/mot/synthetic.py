@@ -1,7 +1,7 @@
 """Synthetic street scenes for testing the tracking back end before real data is available.
 
 A straight road along world +x. Objects: moving cars / scooters in both directions, a car that
-stops temporarily (IGNORE while stopped), and parked cars / scooters at the kerbs (EXCLUDED, i.e.
+stops temporarily (TRACK while waiting for traffic), and parked cars / scooters at the kerbs (EXCLUDED, i.e.
 not in GT but still seen by the detector -> they are FP if output).
 Detections mimic a monocular 3D front end: per-object AR(1) noise that is largest along the camera
 ray and grows with range, misses, low-score clutter, class flips and duplicated images.
@@ -119,9 +119,8 @@ def simulate(mode='moving', n_frames=200, dt=0.1, seed=0, pose_noise=0.0, dup_pr
             pw, speed = o.state(t)
             pe = transform(T_ego_world, pw)[0]
             parked = o.v == 0.0
-            stopped = o.stop is not None and speed < 0.5
             if not parked:
-                gt.append(dict(id=o.oid, cls=o.cls, xyz=pe, status='IGNORE' if stopped else 'TRACK'))
+                gt.append(dict(id=o.oid, cls=o.cls, xyz=pe, status='TRACK'))
             # detector: sees parked vehicles too
             ray = pe - cam['cam_pos_ego']
             r = np.linalg.norm(ray)

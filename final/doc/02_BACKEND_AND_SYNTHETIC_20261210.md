@@ -15,6 +15,8 @@
 | [`mot/synthetic.py`](../mot/synthetic.py) | 合成街景：移動車輛、暫停車輛（IGNORE）、停放車輛（EXCLUDED）、單目雜訊偵測 |
 | [`scripts/run_synthetic.py`](../scripts/run_synthetic.py) | 合成基準測試，產生 run 目錄與圖表 |
 
+> 12/16 核對後確認，合成場景將暫停設為 IGNORE 是舊測試假設。依[最新規則](01_COMPETITION_RULES_20261210.md)，參與交通的停等車應列 TRACK。
+
 ## 2. HOTA 評估器（已與官方 evaluator 對齊）
 
 - 每個序列先用整段的軟共現次數算 global alignment score，再逐幀以「alignment × 相似度」做 Hungarian 配對，相似度 ≥ α 才算 TP。

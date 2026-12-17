@@ -2,7 +2,7 @@
 
 ## 專案與目錄
 
-這是 SDC 自駕車課程工作區，主要任務是 Midterm01：將影像重建的 3D 點雲配準到 LiDAR 地圖，估計各 Track 每幀 pose；目前共有三條 Track。使用者單人完成一組，個人貢獻依實際工作記為 100%，不安排組員或雙人分工；AI 分工不算組員分工。
+這是 SDC 自駕車課程工作區，**目前主要任務是 Final Tracking（`final/`）**，Midterm01、Midterm02 已結束。Midterm01 是把影像重建的 3D 點雲配準到 LiDAR 地圖，估計三條 Track 的每幀 pose；本檔「Midterm01 專用」的段落只適用於它。使用者單人完成一組，個人貢獻依實際工作記為 100%，不安排組員或雙人分工；AI 分工不算組員分工。
 
 | 位置 | 用途 |
 | --- | --- |
@@ -31,9 +31,9 @@
 - 修改程式前先查是否有執行中的 full（使用者或助理啟動的都算）。保護執行中的程序、原檔與來源 SHA，不停止、重啟或中途換檔；更新先暫存合規 run，等程序退出並核對原 SHA 後才套用。定位／GPU 工作不並行爭用同一張 GPU。
 - Kaggle 提交、E3 上傳與寄信由使用者執行，或依另行明確授權操作；文件提到交付要求不代表已授權執行。已授權的必要工作持續完成，不增加例行確認關卡。
 
-## 輸出路徑、命名與保存
+## 輸出路徑、命名與保存（Midterm01 專用）
 
-所有完整、短段、研究及環境測試只放在 **`midterm01_gpu/outputs/run/`（單數）**，每次建立新的唯一目錄：
+Final 的 run 路徑、命名與保存規則見 [final/AGENTS.md](final/AGENTS.md)。Midterm01 的所有完整、短段、研究及環境測試只放在 **`midterm01_gpu/outputs/run/`（單數）**，每次建立新的唯一目錄：
 
 | 類型 | 命名 |
 | --- | --- |
@@ -46,7 +46,9 @@
 - 每次 run 保存算法／版本、參數、commit／未提交差異、來源 SHA256、frame manifest、結果、耗時與失敗資訊；分數及來源、舊路徑記在該 run 的 `test_info.json` 等紀錄中。時間戳保持整數精度。
 - 既有結果、已評分 CSV 與來源 SHA 原樣保留；新算法／診斷另存，不覆寫歷史證據。
 
-## 結果檔案與 full 圖表
+## 結果檔案與 full 圖表（Midterm01 專用）
+
+Final 的圖表規格見 [final/AGENTS.md](final/AGENTS.md)「結果圖表」。
 
 - 新 runner 的 `timings.csv` 欄位順序固定為：
 
@@ -87,19 +89,5 @@ idx,original_idx,timestamp_ns,backend,load_ms,registration_ms,total_ms,map_accep
 - 算法說明依「觀察 → 原因假說 → 輸入與步驟 → 驗證結果」展開；英文名詞首次出現附簡短中文解釋，先講物理直覺再給公式，必要時用簡單流程圖或對照表。
 - 正文保留當前版本與必要操作；完整 run ID、SHA、密集數值、歷史測試與稽核細節放文末附錄或可展開區塊，保留可追溯的證據連結。
 - 明確區分「已實作、合成檢查、真實定位、正式成績」；重要限制集中說明。README 優先讓使用者找到目前狀態、操作命令與對應說明，歷史紀錄放後面。
-- 測試完的都放在 `/midterm01/output/run/該次full test track/` 。
-- 測試結果都要給圖表讓我做分析，圖表要放在 `/midterm01/output/run/該次full test track/analysis/` 。
-
-## graphify
-
-This project has a knowledge graph at graphify-out/ with god nodes, community structure, and cross-file relationships.
-
-When the user types `/graphify`, use the installed graphify skill or instructions before doing anything else.
-
-Rules:
-- When graphify-out/graph.json exists, run `graphify query "<question>"` before your first grep, search or source-file read for a codebase question, and put this rule in every subagent prompt that explores code. Read raw files only for lines the graph or an earlier read already located. Use `graphify path "<A>" "<B>"` for relationships and `graphify explain "<concept>"` for focused concepts. These return a scoped subgraph, usually much smaller than GRAPH_REPORT.md or raw grep output.
-- Dirty graphify-out/ files are expected after hooks or incremental updates; dirty graph files are not a reason to skip graphify. Only skip graphify if the task is about stale or incorrect graph output, or the user explicitly says not to use it.
-- If graphify-out/wiki/index.md exists, use it for broad navigation instead of raw source browsing.
-- Read graphify-out/GRAPH_REPORT.md only for broad architecture review or when query/path/explain do not surface enough context.
-- After modifying code, run `graphify update .` to keep the graph current (AST-only, no API cost).
-- A committed graphify-out/graph.json is rewritten whole on every build, so a large diff to it in a pull request is expected. Do not flag it as churn or suggest skipping the graph rebuild or its hooks.
+- 每次測試的輸出放在該任務 AGENTS.md 指定的 run 目錄（Final：`final/outputs/run/<run>/`）。
+- 測試結果都要附圖表讓使用者分析，放在該 run 的 `analysis/`；診斷圖也一樣，並附來源 SHA 的 manifest。

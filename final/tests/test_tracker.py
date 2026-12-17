@@ -88,6 +88,95 @@ class TrackerTest(unittest.TestCase):
         self.assertGreater(s_trk, s_det + 5)
 
 
+class ReacqGateTest(unittest.TestCase):
+    """reacq_*: stricter re-acquisition of a confirmed track after an occlusion (Track01, Test S02 #8)."""
+
+    @staticmethod
+    def _track(tsu, hits=5):
+        from mot.tracker import Track
+        tr = Track(np.array([25.0, 9.0, -1.0]), np.eye(3) * 0.25, 'Scooter', 0.9, 8.0)
+        tr.hits, tr.tsu = hits, tsu
+        return tr
+
+    def test_default_is_off(self):
+        c = TrackerConfig()
+        self.assertEqual(c.reacq_gap, 0)
+        self.assertEqual(c.reacq_iou_dist, 0.0)
+
+    def test_maha_stage_lateral_and_total_limits(self):
+        t = OnlineTracker(TrackerConfig(reacq_gap=5))
+        tr = self._track(tsu=8)
+        u = np.array([25.0, 9.0]) / np.hypot(25.0, 9.0)          # camera at the origin (cam_w None)
+        lat = np.array([-u[1], u[0]])
+        ok = lambda d: t._reacq_ok(tr, tr.x[:3] + np.r_[d, 0.0], 'maha')
+        self.assertTrue(ok(1.0 * lat + 2.0 * u))       # 1 m across, 2.2 m in total
+        self.assertFalse(ok(3.3 * lat + 8.2 * u))      # S02 #8: partial box 8.8 m away
+        self.assertFalse(ok(2.6 * lat))                # another scooter beside the prediction
+        self.assertFalse(ok(0.5 * lat + 4.5 * u))      # along the ray but beyond reacq_dist
+
+    def test_short_gap_and_tentative_tracks_unchanged(self):
+        t = OnlineTracker(TrackerConfig(reacq_gap=5))
+        far = np.array([0.0, 6.0, 0.0])
+        self.assertTrue(t._reacq_ok(self._track(tsu=4), self._track(tsu=4).x[:3] + far, 'maha'))
+        self.assertTrue(t._reacq_ok(self._track(tsu=8, hits=2), self._track(tsu=8).x[:3] + far, 'maha'))
+
+    def test_iou_stage_cap(self):
+        tr = self._track(tsu=10)
+        jump = tr.x[:3] + np.array([-20.0, 0.0, 0.0])         # parked-car track taking a box 20 m nearer
+        self.assertTrue(OnlineTracker(TrackerConfig(reacq_gap=5))._reacq_ok(tr, jump, 'maha') is False)
+        self.assertTrue(OnlineTracker(TrackerConfig(reacq_gap=5, reacq_iou_dist=8.0))._reacq_ok(tr, tr.x[:3] + np.array([5.0, 0.0, 0.0]), 'iou'))
+        self.assertFalse(OnlineTracker(TrackerConfig(reacq_gap=5, reacq_iou_dist=8.0))._reacq_ok(tr, jump, 'iou'))
+
+
+class AssignmentOrderTest(unittest.TestCase):
+    def test_invalid_inactive_pair_cannot_block_an_active_neighbour(self):
+        t = OnlineTracker(TrackerConfig(maha_lat_inactive=1.5))
+        t.tracks = [ReacqGateTest._track(0) for _ in range(3)]
+        t.tracks[1].x[:3] = [25., 0., -1.]
+        t.tracks[2].x[:3] = [25., 3.8, -1.]
+        t.tracks[2].active = True
+        # A 1.6 m jump to the inactive track is cheaper but inadmissible.
+        args = ([1, 2], [1], [None, np.array([25., 1.6, -1.])], [None, np.eye(3)],
+                [None, 'Scooter'], [], {}, 'maha')
+        self.assertEqual(t._associate(*args), [])
+        t.cfg.gate_before_assignment = 1
+        self.assertEqual(t._associate(*args), [(2, 1)])
+        t.tracks[2].active = False
+        self.assertEqual(t._associate(*args), [])
+
+    def test_old_track_cannot_steal_overlapping_box(self):
+        t = OnlineTracker(TrackerConfig(reacq_gap=5, reacq_iou_dist=8., unmatched_iou=.5))
+        t.tracks = [ReacqGateTest._track(8), ReacqGateTest._track(0)]
+        t.tracks[0].x[0] += 9.
+        t.tracks[0].P[:3,:3] = np.eye(3)*4.
+        box = (0., 0., 30., 40.)
+        args = ([0, 1], [0], [t.tracks[1].x[:3]], [np.eye(3)], ['Scooter'],
+                [box], {0: box, 1: (4., 0., 34., 40.)}, 'iou')
+        self.assertEqual(t._associate(*args), [])
+        t.cfg.gate_before_assignment = 1
+        self.assertEqual(t._associate(*args), [(1, 0)])
+        t.cfg.reacq_gap = 0
+        self.assertEqual(t._associate(*args), [(0, 0)])
+
+
+class MahaLatInactiveTest(unittest.TestCase):
+    """maha_lat_inactive: a not yet released track refuses a side-shifted 3D-stage detection (Track01, S02 #16)."""
+
+    def test_default_is_off(self):
+        self.assertEqual(TrackerConfig().maha_lat_inactive, 0.0)
+
+    def test_inactive_only(self):
+        from mot.tracker import Track
+        t = OnlineTracker(TrackerConfig(maha_lat_inactive=1.5))
+        tr = Track(np.array([45.0, 14.0, -1.0]), np.eye(3) * 0.25, 'Scooter', 0.9, 8.0)
+        tr.hits = 30
+        u = np.array([45.0, 14.0]) / np.hypot(45.0, 14.0); lat = np.r_[-u[1], u[0], 0.0]
+        self.assertFalse(t._lat_ok_inactive(tr, tr.x[:3] + 2.4 * lat))
+        self.assertTrue(t._lat_ok_inactive(tr, tr.x[:3] + 1.0 * lat + 3.0 * np.r_[u, 0.0]))
+        tr.active = True
+        self.assertTrue(t._lat_ok_inactive(tr, tr.x[:3] + 2.4 * lat))
+
+
 if __name__ == '__main__':
     unittest.main()
 
@@ -270,3 +359,168 @@ class NetErrBandTest(unittest.TestCase):
         self.assertEqual(net_err_band('Car', 43.3), (-0.242, 0.214, 0.189))
         self.assertEqual(net_err_band('Car', 80.0), (-0.242, 0.214, 0.189))
         self.assertTrue(all(np.isnan(v) for v in net_err_band('Truck', 20.0)))
+
+
+class SplitReversalTest(unittest.TestCase):
+    """split_reversal_k: a heading reversal at speed starts a new output ID; steady motion keeps one ID."""
+
+    def _walk(self, reverse_at=None, k=10):
+        cfg = TrackerConfig(split_reversal_k=k)
+        def pts(t):
+            if reverse_at is None or t < reverse_at:
+                y = 8.0 - 5.0 * t                       # 5 m/s to the right
+            else:
+                y = 8.0 - 5.0 * reverse_at + 5.0 * (t - reverse_at)   # then 5 m/s back to the left
+            return [('Car', np.array([25.0, y, -1.0]))]
+        return run(OnlineTracker(cfg), pts, 80, ego_speed=0.0)
+
+    def test_default_is_off(self):
+        self.assertEqual(TrackerConfig().split_reversal_k, 0)
+
+    def test_min_hits_blocks_an_early_reversal(self):
+        def pts(t):
+            y = 8.0 - 5.0 * t if t < 4.0 else -12.0 + 5.0 * (t - 4.0)
+            return [('Car', np.array([25.0, y, -1.0]))]
+        off = run(OnlineTracker(TrackerConfig()), pts, 80, ego_speed=0.0)
+        gated = run(OnlineTracker(TrackerConfig(split_reversal_k=10, split_reversal_min_hits=1000)), pts, 80,
+                    ego_speed=0.0)
+        self.assertEqual(off, gated)       # the gate blocks every split: identical output, IDs included
+
+    def test_steady_crossing_keeps_one_id(self):
+        outs = self._walk()
+        self.assertEqual({o[0] for f in outs for o in f}, {'1'})
+
+    def test_reversal_starts_a_new_id_and_keeps_the_old_rows(self):
+        outs = self._walk(reverse_at=4.0)
+        ids = [f[0][0] for f in outs if f]
+        self.assertEqual(ids[0], '1')
+        self.assertGreaterEqual(len(set(ids)), 2)
+        first_new = next(i for i, v in enumerate(ids) if v != '1')
+        self.assertTrue(all(v == '1' for v in ids[:first_new]))
+        self.assertTrue(all(v != '1' for v in ids[first_new:]))   # never switches back
+
+
+class HeadingHoldTest(unittest.TestCase):
+    """Low-speed heading hold: centre offset from the last reliable heading, widened by distance travelled."""
+
+    def _track(self, cfg, v, sig=0.1, cls='Car'):
+        from mot.tracker import Track
+        tr = Track(np.zeros(3), np.eye(3), cls, 0.9, 1.0)
+        tr.x = np.array([20.0, 0.0, 0.0, v[0], v[1]])
+        tr.P = np.eye(5) * sig ** 2
+        return tr
+
+    def test_default_off_keeps_slow_track_unshifted(self):
+        trk = OnlineTracker(TrackerConfig(heading_offset=True))
+        tr = self._track(trk.cfg, (5.0, 0.0))
+        trk._heading_shift(tr, np.array([20.0, 0.0, 0.0]), np.zeros(3))
+        self.assertIsNone(tr.head_hold)
+        tr.x[3:5] = (0.3, 0.0)
+        z = np.array([20.0, 0.0, 0.0])
+        np.testing.assert_array_equal(trk._heading_shift(tr, z, np.zeros(3)), z)
+
+    def test_gate_passing_output_identical_with_hold(self):
+        z, cam = np.array([20.0, 0.0, 0.0]), np.zeros(3)
+        a = OnlineTracker(TrackerConfig(heading_offset=True))
+        b = OnlineTracker(TrackerConfig(heading_offset=True, heading_hold=5.0))
+        ta, tb = self._track(a.cfg, (0.0, 5.0)), self._track(b.cfg, (0.0, 5.0))
+        np.testing.assert_array_equal(a._heading_shift(ta, z, cam), b._heading_shift(tb, z, cam))
+        self.assertAlmostEqual(tb.head_hold[0], np.pi / 2)
+
+    def test_stopped_side_view_keeps_offset(self):
+        # Car crossing the ray (side view): delta = half_width - off_end = -0.9 m while moving.
+        trk = OnlineTracker(TrackerConfig(heading_offset=True, heading_hold=5.0))
+        z, cam = np.array([20.0, 0.0, 0.0]), np.zeros(3)
+        tr = self._track(trk.cfg, (0.0, 5.0), sig=0.05)
+        moving = trk._heading_shift(tr, z, cam)
+        tr.x[3:5] = (0.0, 0.2)        # stopped at the same place
+        stopped = trk._heading_shift(tr, z, cam)
+        self.assertAlmostEqual(moving[0], 19.1, places=6)
+        # Expectation over a 0.014 rad heading std at the |cos| kink: 1.8 * 0.014 * sqrt(2/pi) = 0.02 m.
+        self.assertAlmostEqual(stopped[0], moving[0], delta=0.03)
+
+    def test_expectation_matches_sampling(self):
+        from mot.tracker import expected_abs_cos_sin
+        rng = np.random.default_rng(0)
+        for mu, sig in ((0.3, 0.0), (1.2, 0.2), (0.0, 0.7), (2.0, 3.0)):
+            phi = mu + sig * rng.standard_normal(400000)
+            ec, es = expected_abs_cos_sin(mu, sig)
+            self.assertAlmostEqual(ec, np.abs(np.cos(phi)).mean(), delta=0.006)
+            self.assertAlmostEqual(es, np.abs(np.sin(phi)).mean(), delta=0.006)
+
+    def test_long_travel_tends_to_unknown_heading(self):
+        trk = OnlineTracker(TrackerConfig(heading_offset=True, heading_hold=5.0))
+        z, cam = np.array([20.0, 0.0, 0.0]), np.zeros(3)
+        tr = self._track(trk.cfg, (0.0, 5.0), sig=0.05)
+        trk._heading_shift(tr, z, cam)
+        tr.x[:2] += (0.0, 200.0)      # far from where the heading was set: uniform heading
+        tr.x[3:5] = (0.0, 0.2)
+        out = trk._heading_shift(tr, z, cam)
+        expected = 2 / np.pi * (1.8 + 0.9) - 1.8
+        self.assertAlmostEqual(out[0] - 20.0, expected, delta=0.02)
+
+    def test_variant_validation(self):
+        from mot import pipeline
+        with self.assertRaises(ValueError):
+            pipeline.variant('t1_21d+heading_hold=-1')
+        cfg = pipeline.variant('t1_22a')
+        self.assertEqual(cfg.tracker.heading_hold, 5.0)
+        self.assertEqual(pipeline.variant('t1_22b').tracker.heading_hold_cls, 'Car')
+
+    def test_class_filter(self):
+        trk = OnlineTracker(TrackerConfig(heading_offset=True, heading_hold=5.0, heading_hold_cls='Car'))
+        z, cam = np.array([20.0, 0.0, 0.0]), np.zeros(3)
+        tr = self._track(trk.cfg, (0.0, 5.0), sig=0.05, cls='Scooter')
+        self.assertEqual(tr.cls, 'Scooter')
+        trk._heading_shift(tr, z, cam)
+        tr.x[3:5] = (0.0, 0.2)
+        np.testing.assert_array_equal(trk._heading_shift(tr, z, cam), z)
+
+
+class HeadingSoftTest(unittest.TestCase):
+    """Soft heading: offset averaged over the velocity-direction uncertainty, no speed gate."""
+
+    def _track(self, v, P, cls='Car'):
+        from mot.tracker import Track
+        tr = Track(np.zeros(3), np.eye(3), cls, 0.9, 1.0)
+        tr.x = np.array([20.0, 0.0, 0.0, v[0], v[1]])
+        tr.P = np.eye(5)
+        tr.P[3:5, 3:5] = P
+        return tr
+
+    def test_new_track_gets_unknown_heading_average(self):
+        trk = OnlineTracker(TrackerConfig(heading_offset=True, heading_soft=1))
+        z, cam = np.array([20.0, 0.0, 0.0]), np.zeros(3)
+        out = trk._heading_shift(self._track((0.0, 0.0), np.eye(2)), z, cam)
+        self.assertAlmostEqual(out[0] - 20.0, 2 / np.pi * 2.7 - 1.8, places=3)
+
+    def test_confident_velocity_matches_point_estimate(self):
+        trk = OnlineTracker(TrackerConfig(heading_offset=True, heading_soft=1))
+        z, cam = np.array([20.0, 0.0, 0.0]), np.zeros(3)
+        out = trk._heading_shift(self._track((0.0, 8.0), np.eye(2) * 1e-6), z, cam)
+        self.assertAlmostEqual(out[0], 19.1, delta=0.005)
+
+    def test_offset_continuous_in_speed(self):
+        trk = OnlineTracker(TrackerConfig(heading_offset=True, heading_soft=1))
+        z, cam = np.array([20.0, 0.0, 0.0]), np.zeros(3)
+        xs = [trk._heading_shift(self._track((0.0, s), np.eye(2)), z, cam)[0] for s in np.linspace(0.1, 6, 120)]
+        self.assertLess(np.abs(np.diff(xs)).max(), 0.05)
+        self.assertGreater(xs[0], xs[-1])     # side-on offset grows as the heading becomes certain
+
+    def test_hold_used_when_more_certain(self):
+        trk = OnlineTracker(TrackerConfig(heading_offset=True, heading_soft=1, heading_hold=5.0))
+        z, cam = np.array([20.0, 0.0, 0.0]), np.zeros(3)
+        tr = self._track((0.0, 8.0), np.eye(2) * 0.01)
+        moving = trk._heading_shift(tr, z, cam)
+        tr.x[3:5] = (0.0, 0.1)
+        stopped = trk._heading_shift(tr, z, cam)
+        self.assertAlmostEqual(stopped[0], moving[0], delta=0.01)
+
+    def test_class_filter_and_variants(self):
+        from mot import pipeline
+        trk = OnlineTracker(TrackerConfig(heading_offset=True, heading_soft=1, heading_soft_cls='Car'))
+        z, cam = np.array([20.0, 0.0, 0.0]), np.zeros(3)
+        np.testing.assert_array_equal(trk._heading_shift(self._track((0.0, 0.5), np.eye(2), 'Scooter'), z, cam), z)
+        self.assertEqual(pipeline.variant('t1_23b').tracker.heading_soft_cls, 'Car')
+        with self.assertRaises(ValueError):
+            pipeline.variant('t1_21d+heading_soft=2')

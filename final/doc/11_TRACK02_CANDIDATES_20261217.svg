@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="614" viewBox="0 0 1200 614">
+<title>Track02 M02 機車候選的框中心與分數</title>
+<desc>依 T2-26 逐幀偵測與追蹤紀錄繪製。左圖顯示內部軌跡 47 從相鄰框跳到騎士框。右圖顯示 S_110 附近兩組相鄰候選，較接近標註者的分數反而較低。</desc>
+<style>
+text {font-family:"Noto Sans CJK TC",sans-serif;fill:#18344a;font-size:16px}
+.h{font-size:22px;font-weight:bold}.t{font-size:28px;font-weight:bold}.n{font-size:15px;fill:#496276}
+.a text{fill:#006b61;font-weight:bold;text-anchor:end}.b text{fill:#ac4813;font-weight:bold}
+.a circle{fill:#008574}.b circle{fill:#d36320}.l{fill:none;stroke-width:3;stroke-linejoin:round}
+</style>
+<rect width="1200" height="614" fill="#f5f8fa"/>
+<text x="34" y="46" class="t">兩輛機車的候選框，在哪一步被丟掉？</text>
+<text x="1164" y="44" text-anchor="end" class="n">Track02　/　M02 Dev　/　T2-26</text>
+<text x="35" y="81">橫軸為框中心 u（像素），向右增加。每列是一張不同曝光，點旁數字是偵測分數。兩圖水平比例不同。</text>
+<rect x="24" y="105" width="568" height="432" rx="12" fill="white"/>
+<rect x="608" y="105" width="568" height="432" rx="12" fill="white"/>
+<text x="46" y="143" class="h">S_107　同一內部 ID 跨過約 126 px</text>
+<text x="631" y="143" class="h">S_110　分數高的框，位置反而更遠</text>
+<text x="46" y="173" class="n">綠點為帶騎士候選，深藍圈線為 uid 47 實際採用的框</text>
+<text x="631" y="173" class="n">綠點為距標註 2 m 內的最近框，橘點為另一個帶騎士框</text>
+<g text-anchor="middle" class="n">
+<text x="61" y="210">幀</text><text x="112" y="210">800</text><text x="232" y="210">850</text><text x="352" y="210">900</text><text x="472" y="210">950</text>
+<text x="651" y="210">幀</text><text x="732" y="210">720</text><text x="802" y="210">730</text><text x="872" y="210">740</text><text x="942" y="210">750</text><text x="1012" y="210">760</text><text x="1082" y="210">770</text>
+</g>
+<path d="M112 220V486M232 220V486M352 220V486M472 220V486M732 220V486M802 220V486M872 220V486M942 220V486M1012 220V486M1082 220V486" stroke="#dce7ee"/>
+<path d="M90 234H563M90 274H563M90 314H563M90 354H563M90 394H563M90 434H563M90 474H563M689 234H1140M689 274H1140M689 314H1140M689 354H1140M689 394H1140M689 434H1140M689 474H1140" stroke="#edf2f5"/>
+<g text-anchor="middle">
+<text x="61" y="240">28</text><text x="61" y="280">29</text><text x="61" y="320">30</text><text x="61" y="360">32</text><text x="61" y="400">33</text><text x="61" y="440">34</text><text x="61" y="480">35</text>
+<text x="651" y="240">190</text><text x="651" y="280">191</text><text x="651" y="320">192</text><text x="651" y="360">193</text><text x="651" y="400">194</text><text x="651" y="440">195</text><text x="651" y="480">196</text>
+</g>
+<path class="l" stroke="#008574" stroke-dasharray="5 5" d="M161 234L160 274 167 314 168 354 169 394 171 434 172 474M817 234L803 274 819 314 846 354 881 394 938 434 1018 474"/>
+<path class="l" stroke="#d36320" stroke-dasharray="5 5" d="M860 234L883 274 897 314 925 354 960 394 998 434"/>
+<g class="a">
+<circle cx="161" cy="234" r="6"/><text x="146" y="240">0.26</text>
+<circle cx="160" cy="274" r="6"/><text x="145" y="280">0.31</text>
+<circle cx="167" cy="314" r="6"/><text x="152" y="320">0.38</text>
+<circle cx="168" cy="354" r="6"/><text x="153" y="360">0.33</text>
+<circle cx="169" cy="394" r="6"/><text x="154" y="400">0.49</text>
+<circle cx="171" cy="434" r="6"/><text x="153" y="440">0.61</text>
+<circle cx="172" cy="474" r="6"/><text x="154" y="480">0.64</text>
+<circle cx="817" cy="234" r="6"/><text x="802" y="240">0.07</text>
+<circle cx="803" cy="274" r="6"/><text x="788" y="280">0.12</text>
+<circle cx="819" cy="314" r="6"/><text x="804" y="320">0.13</text>
+<circle cx="846" cy="354" r="6"/><text x="831" y="360">0.09</text>
+<circle cx="881" cy="394" r="6"/><text x="866" y="400">0.07</text>
+<circle cx="938" cy="434" r="6"/><text x="923" y="440">0.08</text>
+<circle cx="1018" cy="474" r="6"/><text x="1003" y="480">0.23</text>
+</g>
+<g class="b">
+<circle cx="473" cy="394" r="6"/><text x="490" y="400">0.51</text>
+<circle cx="860" cy="234" r="6"/><text x="875" y="240">0.19</text>
+<circle cx="883" cy="274" r="6"/><text x="898" y="280">0.21</text>
+<circle cx="897" cy="314" r="6"/><text x="912" y="320">0.27</text>
+<circle cx="925" cy="354" r="6"/><text x="940" y="360">0.22</text>
+<circle cx="960" cy="394" r="6"/><text x="975" y="400">0.24</text>
+<circle cx="998" cy="434" r="6"/><text x="1013" y="440">0.20</text>
+</g>
+<g stroke="#203d62" fill="none" stroke-width="3">
+<circle cx="473" cy="394" r="11"/><circle cx="171" cy="434" r="11"/><circle cx="172" cy="474" r="11"/>
+<path d="M462 396L182 433M171 445L172 463"/>
+</g>
+<text x="252" y="382">第 33 幀從無騎士框建軌</text>
+<text x="208" y="480">第 35 幀首次輸出 #10</text>
+<text x="46" y="518" class="n">第 33 幀的 0.49 框距標註僅約 0.2 m，沒有被採用。</text>
+<text x="631" y="518" class="n">第 190–195 幀的六個綠點均低於 0.20，進配對前就被排除。</text>
+<text x="36" y="570" class="n">資料取自 2612172230_0002 的 detections 與 layers。僅選列相關候選，虛線按幀連接供目視比較，沒有判定真實身分。</text>
+<text x="36" y="596" class="n">距離為 Dev 標註與單幀三維量測的直線距離。標註只用於事後審查，線上追蹤無法事先選出最近框。</text>
+</svg>

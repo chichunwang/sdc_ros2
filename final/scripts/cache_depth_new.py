@@ -7,6 +7,8 @@
       python scripts/cache_depth_new.py --model da3metric --seqs M02 S01 S02
 
 Models (source checkouts under outputs/cache/src, commits recorded in each cache's meta):
+  ma_point  MetricAnything Student PointMap with calibrated horizontal FoV. Same PYTHONPATH as moge2.
+  ma_depth  MetricAnything Student DepthMap with calibrated fx, using the pinned student_depthmap checkout.
   moge2     microsoft/moge-2-vitl (MoGe-2, metric point map). The horizontal FoV is given from the calibrated fx,
             so only the scale/shape is predicted. Depth = z of the point map (metres), mask not applied.
   da3metric depth-anything/DA3METRIC-LARGE (Depth Anything 3 metric). Metres = focal * output / 300 with focal the
@@ -21,6 +23,7 @@ import subprocess
 import sys
 import time
 import types
+from itertools import islice
 from pathlib import Path
 
 import cv2
@@ -28,7 +31,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from mot.dataset import DATASETS, iter_frames, sequences  # noqa: E402
+from mot.dataset import DATASETS, iter_frames, per_image_results, sequences  # noqa: E402
 from mot.depth import cache_path  # noqa: E402
 
 OUT_HW = (464, 720)
@@ -68,6 +71,73 @@ class MoGe2:
                 d = torch.sqrt(d.clamp(min=1e-3) * torch.flip(df, dims=[1]).clamp(min=1e-3))
         d = torch.nn.functional.interpolate(d[None, None], size=OUT_HW, mode='bilinear', align_corners=False)[0, 0]
         return d.cpu().numpy().astype(np.float16)
+
+
+def metric_weights(kind, revision, checksum, src, commit):
+    """Pin both executable source and published weights. Never unpickle unverified downloads."""
+    from huggingface_hub import hf_hub_download
+    from create_run import digest
+    if git_rev(ROOT / src) != commit:
+        raise RuntimeError(f'Need {src} at {commit}')
+    repo = 'yjh001/metricanything_student_' + kind
+    path = hf_hub_download(repo_id=repo, revision=revision, filename='student_' + kind + '.pt')
+    if digest(path) != checksum:
+        raise ValueError('MetricAnything checkpoint SHA256 mismatch')
+    return path, dict(model=repo, revision=revision, weights_sha256=checksum, license='Apache-2.0',
+                      src=src, commit=commit, fov_from_K=True, apply_mask=False)
+
+
+class MetricPoint(MoGe2):
+    """MoGe-2 architecture with the prompt-free MetricAnything weights."""
+    def __init__(self, device='cuda'):
+        import torch
+        path, self.config = metric_weights(
+            'pointmap', '8f1f08c53c683d4e19864601dfaf78515f29a63b',
+            'f3b49bf78bc2699e79a7c8a53498d4520b30d2c1620c5c4f6f02cc7e94229d58',
+            'outputs/cache/src/moge_repo', '085eb036a49278290eb3d00e8d0d7b53b0fce8dc')
+        from moge.model.v2 import MoGeModel
+        self.torch, self.device = torch, device
+        ckpt = torch.load(path, map_location='cpu', weights_only=True)
+        self.model = MoGeModel(**ckpt['model_config'])
+        self.model.load_state_dict(ckpt['model'], strict=True)
+        self.model.to(device).eval()
+
+
+class MetricDepth:
+    """Focal length is in original pixels. The official model handles its internal resize."""
+    def __init__(self, device='cuda'):
+        import os
+        import torch
+        path, self.config = metric_weights(
+            'depthmap', 'cae9b4eb052e827048c9b385366c6d0dce83fb01',
+            '4553a58de46664c26616829183cfb38db09e986d706c4c43e06f6a37e2bebddc',
+            'outputs/cache/src/metric_anything', '616a5e6762f5fc40d1a4ef990fee04c800532f59')
+        self.torch, self.device = torch, device
+        # The upstream DINOv3 factory loads "network" relative to the current directory.
+        package = ROOT / self.config['src'] / 'models/student_depthmap'
+        previous = Path.cwd()
+        path = Path(path).resolve()
+        sys.path.insert(0, str(package))
+        try:
+            os.chdir(package)
+            from depth_model import MetricAnythingDepthMap
+            self.model = MetricAnythingDepthMap.from_pretrained(
+                path, model_kwargs=dict(device='cpu', weights_only=True, strict=True))
+        finally:
+            sys.path.pop(0)
+            os.chdir(previous)
+        self.model.half().to(device).eval()
+        self.mean = torch.tensor([.485, .456, .406], device=device).view(3, 1, 1)
+        self.std = torch.tensor([.229, .224, .225], device=device).view(3, 1, 1)
+
+    def __call__(self, img_bgr, K):
+        torch = self.torch
+        with torch.inference_mode(), torch.autocast(device_type='cuda', dtype=torch.float16):
+            x = torch.from_numpy(np.ascontiguousarray(img_bgr[:, :, ::-1])).to(self.device).permute(2, 0, 1)
+            x = (x.float() / 255. - self.mean) / self.std
+            z = self.model.infer(x, f_px=float(K[0, 0]))['depth'].float()
+        d = torch.nn.functional.interpolate(z[None, None], size=OUT_HW, mode='bilinear', align_corners=False)
+        return d[0, 0].cpu().numpy().astype(np.float16)
 
 
 class DA3Metric:
@@ -133,7 +203,8 @@ class MoGe3:
         return d.cpu().numpy().astype(np.float16)
 
 
-MODELS = {'moge2': MoGe2, 'moge2flip': MoGe2Flip, 'moge3': MoGe3, 'da3metric': DA3Metric}
+MODELS = {'moge2': MoGe2, 'moge2flip': MoGe2Flip, 'moge3': MoGe3, 'da3metric': DA3Metric,
+          'ma_point': MetricPoint, 'ma_depth': MetricDepth}
 
 
 def main():
@@ -144,7 +215,7 @@ def main():
     ap.add_argument('--limit', type=int, default=0, help='first N frames only (smoke test, writes to <tag>_smoke)')
     a = ap.parse_args()
     tag = (a.tag or a.model) + ('_smoke' if a.limit else '')
-    m = MODELS[a.model]()
+    m = None
     for track, role in [('02', 'development'), ('02', 'test'), ('01', 'test')]:
         ds = DATASETS[track]
         for seq in sequences(ds, role):
@@ -154,12 +225,15 @@ def main():
             if out.exists():
                 print('skip', out)
                 continue
+            if m is None:
+                m = MODELS[a.model]()
             ids, maps, t0 = [], [], time.time()
-            for fr in iter_frames(ds, role, only_seq=[seq]):
-                if a.limit and len(ids) >= a.limit:
-                    break
+            stream = iter_frames(ds, role, only_seq=[seq])
+            if a.limit:
+                stream = islice(stream, a.limit)
+            for fr, value in per_image_results(stream, lambda path, cal: m(cv2.imread(str(path)), cal.K)):
                 ids.append(fr.id)
-                maps.append(m(cv2.imread(str(fr.image_path)), fr.calib.K))
+                maps.append(value)
             out.parent.mkdir(parents=True, exist_ok=True)
             np.savez(out, ids=np.array(ids), depth=np.stack(maps), meta=json.dumps(m.config))
             dd = np.stack(maps).astype(np.float32)
